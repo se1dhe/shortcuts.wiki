@@ -30,6 +30,16 @@ protocol LongformSubtitleRenderingProtocol: Sendable {
         totalDuration: Double
     ) async -> CALayer
 
+    func makeOverlayLayer(
+        renderSize: CGSize,
+        concept: ThematicConcept,
+        timedPhrases: [TimedSubtitlePhrase],
+        acts: [LongformAct],
+        actStartTimes: [Double],
+        totalDuration: Double,
+        movieTitle: String
+    ) async -> CALayer
+
     /// Генерирует статический кадр для SwiftUI превью в фирменном стиле Shortcast
     func renderPreviewImage(
         renderSize: CGSize,
@@ -44,6 +54,25 @@ extension LongformSubtitleRenderingProtocol {
         concept: ThematicConcept,
         timedPhrases: [TimedSubtitlePhrase],
         acts: [LongformAct],
+        actStartTimes: [Double],
+        totalDuration: Double,
+        movieTitle: String
+    ) async -> CALayer {
+        await makeOverlayLayer(
+            renderSize: renderSize,
+            concept: concept,
+            timedPhrases: timedPhrases,
+            acts: acts,
+            actStartTimes: actStartTimes,
+            totalDuration: totalDuration
+        )
+    }
+
+    func makeOverlayLayer(
+        renderSize: CGSize,
+        concept: ThematicConcept,
+        timedPhrases: [TimedSubtitlePhrase],
+        acts: [LongformAct],
         totalDuration: Double
     ) async -> CALayer {
         await makeOverlayLayer(
@@ -52,7 +81,8 @@ extension LongformSubtitleRenderingProtocol {
             timedPhrases: timedPhrases,
             acts: acts,
             actStartTimes: [],
-            totalDuration: totalDuration
+            totalDuration: totalDuration,
+            movieTitle: ""
         )
     }
 

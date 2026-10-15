@@ -5,40 +5,31 @@ import AppKit
 @MainActor
 enum ClipExportHelper {
 
-    /// Prompts the user with an NSSavePanel and exports the clip with active enhancement options.
+    /// Автоматически экспортирует шортс в папку фильма `Export/<Название Фильма>/Shorts/` без показа NSSavePanel
+    /// и подсвечивает готовый файл в Finder.
+    /// Передавайте `workspace`, чтобы сгенерированные обложки записались в сохранённый проект фильма.
     static func downloadClip(
         _ clip: ShortClip,
-        settings: AppSettings
+        settings: AppSettings,
+        workspace: WorkspaceModel? = nil
     ) {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.mpeg4Movie]
-        panel.nameFieldStringValue = clip.suggestedFileName
-        panel.canCreateDirectories = true
-        panel.title = String(localized: "Download short")
-        panel.begin { response in
-            guard response == .OK, let destination = panel.url else { return }
-            Task {
-                let enhance = VideoEnhancementOptions(
-                    preset: clip.videoEnhancementPreset,
-                    rifeFrameRate: clip.videoEnhancementRifeFPS,
-                    realesrganScale: clip.videoEnhancementScale,
-                    sharpness: clip.videoEnhancementSharpness,
-                    contrast: clip.videoEnhancementContrast,
-                    saturation: clip.videoEnhancementSaturation,
-                    bitrateMbps: clip.videoEnhancementBitrate)
-                await clip.export(
-                    to: destination,
-                    workingDirectory: settings.workingDirectory,
-                    customMusicDirectory: settings.customMusicDirectory,
-                    enhancementOptions: enhance)
+        Task {
+            _ = try? await MovieExportManager.autoExportShort(
+                clip: clip,
+                settings: settings,
+                revealInFinder: true
+            )
+            if let workspace {
+                await workspace.syncClipCoversToProject(clip)
             }
         }
     }
 
-    /// Copies given text string to the macOS general pasteboard.
+    /// Copies given text string to the macOS general pasteboard, stripping any HTML/XML tags.
     static func copyToPasteboard(_ text: String) {
+        let cleaned = text.strippingHTMLTags
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        pasteboard.setString(cleaned, forType: .string)
     }
 }

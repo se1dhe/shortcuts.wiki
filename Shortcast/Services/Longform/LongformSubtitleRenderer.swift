@@ -35,13 +35,31 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         actStartTimes: [Double] = [],
         totalDuration: Double = 0.0
     ) async -> CALayer {
+        await makeOverlayLayer(
+            renderSize: renderSize,
+            concept: concept,
+            timedPhrases: timedPhrases,
+            acts: acts,
+            actStartTimes: actStartTimes,
+            totalDuration: totalDuration,
+            movieTitle: ""
+        )
+    }
+
+    func makeOverlayLayer(
+        renderSize: CGSize,
+        concept: ThematicConcept,
+        timedPhrases: [TimedSubtitlePhrase],
+        acts: [LongformAct] = [],
+        actStartTimes: [Double] = [],
+        totalDuration: Double = 0.0,
+        movieTitle: String
+    ) async -> CALayer {
         let rootLayer = CALayer()
         rootLayer.frame = CGRect(origin: .zero, size: renderSize)
         rootLayer.isGeometryFlipped = false
 
         let calculatedTotalDuration = max(totalDuration, timedPhrases.last?.end ?? 300.0)
-        let W = renderSize.width
-        let H = renderSize.height
 
         // 1. Центральное якорное слово концепта (висит весь фильм, плавно растворяется в финале)
         let (conceptLayer, conceptY, _) = buildCentralConceptLayer(
@@ -61,16 +79,31 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         )
         rootLayer.addSublayer(subtitlePhrasesLayer)
 
-        // 3. Вступительная золотая линия и философский слоган (0.0с – 4.2с)
+        // 3. Вступительная золотая линия и адаптивная культовая цитата фильма (0.0с – 4.2с)
         let introTaglineLayer = buildIntroTaglineLayer(
             renderSize: renderSize,
             concept: concept,
             conceptY: conceptY,
-            totalDuration: calculatedTotalDuration
+            totalDuration: calculatedTotalDuration,
+            movieTitle: movieTitle
         )
         rootLayer.addSublayer(introTaglineLayer)
 
-        // 4. Элегантные экранные карточки смены акта (Act Transition Cards)
+        // 4. Опциональная кинематографическая вспышка логотипа канала TELONYX в Cold Open (0.3с – 1.1с)
+        let introLogoFlashLayer = buildIntroLogoFlashLayer(
+            renderSize: renderSize,
+            totalDuration: calculatedTotalDuration
+        )
+        rootLayer.addSublayer(introLogoFlashLayer)
+
+        // 5. Ненавязчивый постоянный полупрозрачный водяной знак канала TELONYX на всю длину эссе
+        let watermarkLayer = buildFullLengthWatermarkLayer(
+            renderSize: renderSize,
+            totalDuration: calculatedTotalDuration
+        )
+        rootLayer.addSublayer(watermarkLayer)
+
+        // 6. Элегантные экранные карточки смены акта (Act Transition Cards)
         let actCardsLayer = buildActTransitionCardsLayer(
             renderSize: renderSize,
             concept: concept,
@@ -334,11 +367,41 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
 
     // MARK: - 3. Вступительный подзаголовок темы (Intro Hook, 0.0с – 4.5с)
 
+    private func resolveAdaptiveQuote(for concept: ThematicConcept, movieTitle: String) -> String {
+        let t = movieTitle.lowercased()
+        let w = concept.word.lowercased()
+
+        if t.contains("погоне за счастьем") || t.contains("pursuit of happyness") || w.contains("счасть") {
+            return "«Никому не позволяй говорить, что ты не сможешь чего-то сделать. Даже мне.»"
+        } else if t.contains("бойцовский клуб") || t.contains("fight club") || w.contains("контрол") || w.contains("разгром") {
+            return "«Мы встретились в странный период моей жизни.»"
+        } else if t.contains("крестный отец") || t.contains("крёстный отец") || t.contains("godfather") || w.contains("семь") {
+            return "«Мужчина, который не проводит время со своей семьей, никогда не станет настоящим мужчиной.»"
+        } else if t.contains("интерстеллар") || t.contains("interstellar") || w.contains("космос") {
+            return "«Любовь — это единственное, способное выйти за пределы времени и пространства.»"
+        } else if t.contains("одержимост") || t.contains("whiplash") || w.contains("величи") {
+            return "«Нет в нашем языке слова более вредного, чем „молодец“.»"
+        } else if t.contains("револьвер") || t.contains("revolver") || w.contains("иллюзи") || w.contains("эго") {
+            return "«Твой главный враг прячется там, где ты меньше всего будешь его искать.»"
+        } else if t.contains("темный рыцарь") || t.contains("dark knight") || t.contains("джокер") || t.contains("joker") {
+            return "«Либо ты умираешь героем, либо живешь до тех пор, пока не становишься злодеем.»"
+        }
+
+        let raw = concept.tagline.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = raw.isEmpty ? concept.philosophicalPremise.trimmingCharacters(in: .whitespacesAndNewlines) : raw
+        if source.isEmpty { return "" }
+        if source.hasPrefix("«") && source.hasSuffix("»") {
+            return source
+        }
+        return "«\(source)»"
+    }
+
     private func buildIntroTaglineLayer(
         renderSize: CGSize,
         concept: ThematicConcept,
         conceptY: CGFloat,
-        totalDuration: Double
+        totalDuration: Double,
+        movieTitle: String = ""
     ) -> CALayer {
         let container = CALayer()
         container.frame = CGRect(origin: .zero, size: renderSize)
@@ -360,8 +423,8 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         lineLayer.shadowOffset = CGSize(width: 0, height: -1.0)
         container.addSublayer(lineLayer)
 
-        // Подзаголовок / тезис размещается строго ПОД золотой чертой с зазором
-        let taglineText = concept.tagline.isEmpty ? concept.philosophicalPremise : concept.tagline
+        // Культовая цитата фильма размещается строго ПОД золотой чертой с зазором
+        let taglineText = resolveAdaptiveQuote(for: concept, movieTitle: movieTitle)
         if !taglineText.isEmpty {
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = .center
@@ -371,17 +434,17 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
             shadow.shadowBlurRadius = 10.0
             shadow.shadowOffset = CGSize(width: 0, height: -2.0)
 
-            let subFont = NSFont.systemFont(ofSize: 18.0, weight: .medium)
+            let subFont = NSFont.systemFont(ofSize: 20.0, weight: .medium)
             let subAttrs: [NSAttributedString.Key: Any] = [
                 .font: subFont,
-                .foregroundColor: NSColor(hex: "#E0E0E0") ?? .lightGray,
+                .foregroundColor: NSColor(hex: "#F0F0F2") ?? .white,
                 .paragraphStyle: paragraph,
                 .shadow: shadow,
                 .kern: 1.8
             ]
 
             let subStr = NSAttributedString(string: taglineText, attributes: subAttrs)
-            let maxTaglineW = min(W * 0.75, 960.0)
+            let maxTaglineW = min(W * 0.75, 980.0)
             let boundingRect = subStr.boundingRect(
                 with: CGSize(width: maxTaglineW, height: 160.0),
                 options: [.usesLineFragmentOrigin, .usesFontLeading]
@@ -417,6 +480,248 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         anim.fillMode = .both
         anim.isRemovedOnCompletion = false
         container.add(anim, forKey: "introTaglineFade")
+
+        return container
+    }
+
+    // MARK: - 3.1. Вспышка логотипа канала в Cold Open (0.3с – 1.1с)
+
+    private func buildIntroLogoFlashLayer(
+        renderSize: CGSize,
+        totalDuration: Double
+    ) -> CALayer {
+        let container = CALayer()
+        container.frame = CGRect(origin: .zero, size: renderSize)
+        container.opacity = 0.0
+
+        let W = renderSize.width
+        let H = renderSize.height
+        let t = max(totalDuration, 5.0)
+
+        let goldColor = NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.35, alpha: 1.0)
+
+        let emblemD: CGFloat = 220.0
+        let badgeX = (W - emblemD) / 2.0
+        let badgeY = H * 0.72 // Элегантное верхне-центральное размещение над темой
+
+        let badgeLayer = CALayer()
+        badgeLayer.frame = CGRect(x: badgeX, y: badgeY, width: emblemD, height: emblemD)
+        badgeLayer.contentsScale = 2.0
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        if let ctx = CGContext(
+            data: nil,
+            width: Int(emblemD * 2.0),
+            height: Int(emblemD * 2.0),
+            bitsPerComponent: 8,
+            bytesPerRow: Int(emblemD * 2.0) * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) {
+            ctx.scaleBy(x: 2.0, y: 2.0)
+            let nsContext = NSGraphicsContext(cgContext: ctx, flipped: false)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = nsContext
+
+            let emblemRect = CGRect(x: 0.0, y: 0.0, width: emblemD, height: emblemD)
+            let clipPath = NSBezierPath(ovalIn: emblemRect)
+
+            // Мягкая тень вместо прежней тёмной пилюли
+            NSGraphicsContext.saveGraphicsState()
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.55)
+            shadow.shadowBlurRadius = 18.0
+            shadow.shadowOffset = NSSize(width: 0.0, height: -3.0)
+            shadow.set()
+            NSColor(calibratedRed: 0.04, green: 0.04, blue: 0.06, alpha: 0.92).setFill()
+            clipPath.fill()
+            NSGraphicsContext.restoreGraphicsState()
+
+            NSGraphicsContext.saveGraphicsState()
+            clipPath.addClip()
+            if let logoImg = NSImage(named: "TelonyxLogo") {
+                logoImg.draw(in: emblemRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            } else {
+                // Текстовый фолбэк: тёмный круг с надписью TELONYX
+                NSColor(calibratedRed: 0.04, green: 0.04, blue: 0.06, alpha: 0.92).setFill()
+                clipPath.fill()
+                let titleAttrs: [NSAttributedString.Key: Any] = [
+                    .font: SubtitleRenderer.resolveFont(name: "RussoOne-Regular", size: 24.0, fallback: .bold),
+                    .foregroundColor: goldColor,
+                    .kern: 2.0
+                ]
+                let titleStr = NSAttributedString(string: "TELONYX", attributes: titleAttrs)
+                let titleSize = titleStr.size()
+                titleStr.draw(at: NSPoint(
+                    x: emblemRect.midX - titleSize.width / 2.0,
+                    y: emblemRect.midY - titleSize.height / 2.0
+                ))
+            }
+            NSGraphicsContext.restoreGraphicsState()
+
+            let ring = NSBezierPath(ovalIn: emblemRect.insetBy(dx: 0.9, dy: 0.9))
+            goldColor.setStroke()
+            ring.lineWidth = 1.8
+            ring.stroke()
+
+            NSGraphicsContext.restoreGraphicsState()
+
+            if let img = ctx.makeImage() {
+                badgeLayer.contents = img
+            }
+        }
+
+        container.addSublayer(badgeLayer)
+
+        // Анимация вспышки: 0.3с появление -> 0.6с пик -> 1.1с плавное растворение
+        let tStart = 0.30 / t
+        let tPeak = 0.55 / t
+        let tHold = 0.75 / t
+        let tEnd = 1.10 / t
+
+        let anim = CAKeyframeAnimation(keyPath: "opacity")
+        anim.values = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+        anim.keyTimes = [
+            NSNumber(value: 0.0),
+            NSNumber(value: tStart),
+            NSNumber(value: tPeak),
+            NSNumber(value: tHold),
+            NSNumber(value: tEnd),
+            NSNumber(value: 1.0)
+        ]
+        anim.duration = t
+        anim.beginTime = AVCoreAnimationBeginTimeAtZero
+        anim.fillMode = .both
+        anim.isRemovedOnCompletion = false
+        container.add(anim, forKey: "logoFlashFade")
+
+        return container
+    }
+
+    // MARK: - 3.2. Ненавязчивый водяной знак на всю длину эссе
+
+    private func buildFullLengthWatermarkLayer(
+        renderSize: CGSize,
+        totalDuration: Double
+    ) -> CALayer {
+        let container = CALayer()
+        container.frame = CGRect(origin: .zero, size: renderSize)
+        container.opacity = 0.0
+
+        let W = renderSize.width
+        let H = renderSize.height
+        let t = max(totalDuration, 5.0)
+
+        // Правый верхний угол (отступ от краев 42px)
+        let markS: CGFloat = 32.0
+        let markX = W - markS - 44.0
+        let markY = H - markS - 38.0
+
+        let markLayer = CALayer()
+        markLayer.frame = CGRect(x: markX, y: markY, width: markS, height: markS)
+        markLayer.contentsScale = 2.0
+
+        if let logoImg = NSImage(named: "TelonyxLogo") {
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            if let ctx = CGContext(
+                data: nil,
+                width: Int(markS * 2.0),
+                height: Int(markS * 2.0),
+                bitsPerComponent: 8,
+                bytesPerRow: Int(markS * 2.0) * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) {
+                ctx.scaleBy(x: 2.0, y: 2.0)
+                let nsContext = NSGraphicsContext(cgContext: ctx, flipped: false)
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = nsContext
+
+                let emblemRect = CGRect(x: 0.0, y: 0.0, width: markS, height: markS)
+                NSGraphicsContext.saveGraphicsState()
+                let clipPath = NSBezierPath(ovalIn: emblemRect)
+                clipPath.addClip()
+                logoImg.draw(in: emblemRect, from: .zero, operation: .sourceOver, fraction: 0.95)
+                NSGraphicsContext.restoreGraphicsState()
+
+                let ring = NSBezierPath(ovalIn: emblemRect.insetBy(dx: 0.6, dy: 0.6))
+                NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.35, alpha: 0.85).setStroke()
+                ring.lineWidth = 1.1
+                ring.stroke()
+
+                NSGraphicsContext.restoreGraphicsState()
+
+                if let img = ctx.makeImage() {
+                    markLayer.contents = img
+                }
+            }
+        } else {
+            // Текстовый фолбэк: прежняя метка «TELONYX» Russo One 14
+            let markW: CGFloat = 160.0
+            let markH: CGFloat = 34.0
+            markLayer.frame = CGRect(x: W - markW - 44.0, y: H - markH - 38.0, width: markW, height: markH)
+
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            if let ctx = CGContext(
+                data: nil,
+                width: Int(markW * 2.0),
+                height: Int(markH * 2.0),
+                bitsPerComponent: 8,
+                bytesPerRow: Int(markW * 2.0) * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) {
+                ctx.scaleBy(x: 2.0, y: 2.0)
+                let nsContext = NSGraphicsContext(cgContext: ctx, flipped: false)
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = nsContext
+
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(0.8)
+                shadow.shadowBlurRadius = 4.0
+                shadow.shadowOffset = NSSize(width: 0, height: -1.0)
+
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: SubtitleRenderer.resolveFont(name: "RussoOne-Regular", size: 14.0, fallback: .bold),
+                    .foregroundColor: NSColor(calibratedWhite: 1.0, alpha: 0.95),
+                    .shadow: shadow,
+                    .kern: 3.0
+                ]
+                let str = NSAttributedString(string: "TELONYX", attributes: attrs)
+                let sSize = str.size()
+                str.draw(at: NSPoint(x: markW - sSize.width - 4.0, y: (markH - sSize.height) / 2.0))
+
+                NSGraphicsContext.restoreGraphicsState()
+
+                if let img = ctx.makeImage() {
+                    markLayer.contents = img
+                }
+            }
+        }
+
+        container.addSublayer(markLayer)
+
+        // Плавное появление (0.5с) до полупрозрачного уровня (0.26) на всю длину фильма, мягкий уход в финале
+        let outroStartTime = max(0.0, totalDuration - 2.0)
+        let tFadeIn = min(1.0 / t, 0.05)
+        let tOutro = max(tFadeIn + 0.01, outroStartTime / t)
+
+        let anim = CAKeyframeAnimation(keyPath: "opacity")
+        anim.values = [0.0, 0.26, 0.26, 0.0]
+        anim.keyTimes = [
+            NSNumber(value: 0.0),
+            NSNumber(value: tFadeIn),
+            NSNumber(value: tOutro),
+            NSNumber(value: 1.0)
+        ]
+        anim.duration = t
+        anim.beginTime = AVCoreAnimationBeginTimeAtZero
+        anim.fillMode = .both
+        anim.isRemovedOnCompletion = false
+        container.add(anim, forKey: "watermarkFullLengthFade")
 
         return container
     }

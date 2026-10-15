@@ -8,7 +8,7 @@ struct ThematicConceptSelectionSheet: View {
     let aiReasoning: String?
     let onSelect: (ThematicConcept, String, LongformAudioSettings) -> Void
     let onCancel: () -> Void
-    let onRegenerate: (() -> Void)?
+    let onRegenerate: (() async -> Void)?
 
     @State private var editedMovieTitle: String
     @State private var selectedConceptId: String? = nil
@@ -60,7 +60,7 @@ struct ThematicConceptSelectionSheet: View {
         aiReasoning: String? = nil,
         onSelect: @escaping (ThematicConcept, String, LongformAudioSettings) -> Void,
         onCancel: @escaping () -> Void,
-        onRegenerate: (() -> Void)? = nil
+        onRegenerate: (() async -> Void)? = nil
     ) {
         self.initialMovieTitle = movieTitle
         self._editedMovieTitle = State(initialValue: movieTitle)
@@ -149,9 +149,11 @@ struct ThematicConceptSelectionSheet: View {
                     if let onRegenerate {
                         Button {
                             isRegenerating = true
-                            onRegenerate()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                                isRegenerating = false
+                            Task {
+                                await onRegenerate()
+                                await MainActor.run {
+                                    isRegenerating = false
+                                }
                             }
                         } label: {
                             HStack(spacing: 5) {
@@ -160,14 +162,14 @@ struct ThematicConceptSelectionSheet: View {
                                 } else {
                                     Image(systemName: "sparkles")
                                 }
-                                Text(isRegenerating ? "Анализ сценария..." : "Пересчитать темы с AI")
+                                Text(isRegenerating ? "Нейросеть анализирует сценарий..." : "Пересчитать темы с AI")
                             }
                             .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
                         .tint(.yellow)
                         .disabled(isRegenerating)
-                        .help("Повторно запустить глубокий анализ сценария через нейросеть Director")
+                        .help("Повторно запустить глубокий анализ сценария через нейросеть Director (5–15 сек)")
                     }
                 }
 

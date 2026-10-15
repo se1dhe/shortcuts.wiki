@@ -7,12 +7,16 @@ import AVKit
 struct ShortClipSceneEditorView: View {
 
     @Bindable var clip: ShortClip
+    @Environment(WorkspaceModel.self) private var workspace
 
     @State private var player: AVPlayer?
     @State private var isPlaying = false
     @State private var currentTime: Double = 0
     @State private var timeObserverToken: Any?
     @State private var activeSeekTime: Double?
+    @State private var isRetrimming = false
+    @State private var retrimError: String? = nil
+    @State private var retrimTask: Task<Void, Never>? = nil
 
     private var duration: Double {
         clip.clipJob?.durationSeconds ?? max(clip.candidate.duration, 1.0)
@@ -61,6 +65,19 @@ struct ShortClipSceneEditorView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 } else {
                     ProgressView("Загрузка видео…")
+                }
+
+                if isRetrimming {
+                    Color.black.opacity(0.65)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay {
+                            VStack(spacing: 8) {
+                                ProgressView().controlSize(.regular)
+                                Text("Нарезка сцены из фильма…")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.white)
+                            }
+                        }
                 }
             }
             .aspectRatio(9/16, contentMode: .fit)
@@ -113,7 +130,10 @@ struct ShortClipSceneEditorView: View {
     private var controlsColumn: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                // Карточка In/Out тримминга
+                // Карточка границ сцены в фильме (удлинение/укорачивание сцены как в эссе!)
+                movieTimelineTrimmerCard
+
+                // Карточка точного тримминга
                 trimmerCard
 
                 // Список диалогов в сцене
@@ -121,6 +141,94 @@ struct ShortClipSceneEditorView: View {
             }
             .padding(.horizontal, 8)
         }
+    }
+
+    // MARK: - Movie Timeline Trimmer Card (как в эссе!)
+
+    private var movieTimelineTrimmerCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Границы сцены в фильме", systemImage: "film.stack")
+                    .font(.headline)
+
+                Spacer()
+
+                if isRetrimming {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Нарезка из фильма…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let err = retrimError {
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            // Статистика таймингов в фильме
+            HStack(spacing: 12) {
+                timeStatPill(title: "В фильме (In)", timecode: formatTimecode(clip.candidate.start))
+                timeStatPill(title: "В фильме (Out)", timecode: formatTimecode(clip.candidate.end))
+                timeStatPill(title: "Хронометраж", timecode: String(format: "%.1f с", clip.candidate.duration), isAccent: true)
+            }
+
+            Divider()
+
+            // Панель 1: НАЧАЛО СЦЕНЫ В ФИЛЬМЕ (IN)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("НАЧАЛО СЦЕНЫ В ФИЛЬМЕ (IN):", systemImage: "arrow.right.to.line")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+
+                    Text(formatTimecode(clip.candidate.start))
+                        .font(.callout.monospacedDigit().weight(.bold))
+                        .foregroundStyle(.primary)
+
+                    Spacer()
+                }
+
+                HStack(spacing: 6) {
+                    stepButton(label: "-5.0с") { nudgeMovieStart(-5.0) }
+                    stepButton(label: "-1.0с") { nudgeMovieStart(-1.0) }
+                    stepButton(label: "-0.1с") { nudgeMovieStart(-0.1) }
+                    stepButton(label: "+0.1с") { nudgeMovieStart(+0.1) }
+                    stepButton(label: "+1.0с") { nudgeMovieStart(+1.0) }
+                    stepButton(label: "+5.0с") { nudgeMovieStart(+5.0) }
+                }
+                .disabled(isRetrimming)
+            }
+
+            // Панель 2: КОНЕЦ СЦЕНЫ В ФИЛЬМЕ (OUT)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("КОНЕЦ СЦЕНЫ В ФИЛЬМЕ (OUT):", systemImage: "arrow.left.to.line")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+
+                    Text(formatTimecode(clip.candidate.end))
+                        .font(.callout.monospacedDigit().weight(.bold))
+                        .foregroundStyle(.primary)
+
+                    Spacer()
+                }
+
+                HStack(spacing: 6) {
+                    stepButton(label: "-5.0с") { nudgeMovieEnd(-5.0) }
+                    stepButton(label: "-1.0с") { nudgeMovieEnd(-1.0) }
+                    stepButton(label: "-0.1с") { nudgeMovieEnd(-0.1) }
+                    stepButton(label: "+0.1с") { nudgeMovieEnd(+0.1) }
+                    stepButton(label: "+1.0с") { nudgeMovieEnd(+1.0) }
+                    stepButton(label: "+5.0с") { nudgeMovieEnd(+5.0) }
+                }
+                .disabled(isRetrimming)
+            }
+        }
+        .padding(14)
+        .background(Color.yellow.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.yellow.opacity(0.25), lineWidth: 1))
     }
 
     // MARK: - Trimmer Card
@@ -328,6 +436,45 @@ struct ShortClipSceneEditorView: View {
 
     private func isSegmentInRange(_ segment: SubtitleSegment) -> Bool {
         segment.end > clip.trimStartSeconds && segment.start < effectiveEnd
+    }
+
+    // MARK: - Movie Timeline Nudge & Retrim (как в эссе!)
+
+    private func nudgeMovieStart(_ delta: Double) {
+        let newStart = max(0.0, (clip.candidate.start + delta * 10).rounded() / 10)
+        guard newStart < clip.candidate.end - 1.0 else { return }
+        performMovieRetrim(newStart: newStart, newEnd: clip.candidate.end)
+    }
+
+    private func nudgeMovieEnd(_ delta: Double) {
+        let newEnd = max(clip.candidate.start + 1.0, (clip.candidate.end + delta * 10).rounded() / 10)
+        performMovieRetrim(newStart: clip.candidate.start, newEnd: newEnd)
+    }
+
+    private func performMovieRetrim(newStart: Double, newEnd: Double) {
+        retrimTask?.cancel()
+        isRetrimming = true
+        retrimError = nil
+        retrimTask = Task {
+            do {
+                _ = try await workspace.retrimClipFromMovie(
+                    clip: clip,
+                    newMovieStart: newStart,
+                    newMovieEnd: newEnd
+                )
+                await MainActor.run {
+                    isRetrimming = false
+                    setupPlayer()
+                }
+            } catch {
+                if !Task.isCancelled {
+                    await MainActor.run {
+                        isRetrimming = false
+                        retrimError = error.localizedDescription
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Trimming Nudge

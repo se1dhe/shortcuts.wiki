@@ -35,6 +35,7 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
         concept: ThematicConcept,
         audioSettings: LongformAudioSettings,
         existingArc: LongformNarrativeArc? = nil,
+        llmActs: [LongformActDescriptor]? = nil,
         workingDirectory: URL? = nil,
         progressHandler: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> LongformBuildResult {
@@ -50,7 +51,8 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
                 from: transcript,
                 concept: concept,
                 movieTitle: movieTitle,
-                targetDuration: 520.0
+                targetDuration: 520.0,
+                llmActs: llmActs
             )
         }
 
@@ -310,14 +312,15 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
         instruction.layerInstructions = [layerInstruction]
         videoComposition.instructions = [instruction]
 
-        // Накладываем оверлей Shortcast Cinema (титульная карточка темы, ритмичные субтитры, карточки актов)
+        // Накладываем оверлей Shortcast Cinema (титульная карточка темы, ритмичные субтитры, карточки актов, вспышка логотипа и водяной знак)
         let overlayLayer = await subtitleRenderer.makeOverlayLayer(
             renderSize: renderSize,
             concept: concept,
             timedPhrases: timedPhrases,
             acts: arc.acts,
             actStartTimes: actStartTimes,
-            totalDuration: totalDuration
+            totalDuration: totalDuration,
+            movieTitle: arc.movieTitle
         )
 
         // Подложка глубокого чёрного цвета (YUV Black Fix — предотвращает появление зелёных полос)

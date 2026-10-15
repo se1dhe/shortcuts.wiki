@@ -8,10 +8,14 @@ struct ShortClipStyleAudioEditorView: View {
 
     @Bindable var clip: ShortClip
     @Environment(AppSettings.self) private var settings
+    @Environment(WorkspaceModel.self) private var workspace
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                // 0. Обложка шортса (9:16 и 1:1) для соцсетей и Telegram
+                coverSection
+
                 // 1. Оформление хука на видео
                 hookStyleSection
 
@@ -41,6 +45,79 @@ struct ShortClipStyleAudioEditorView: View {
             }
             .padding(16)
         }
+    }
+
+    // MARK: - 0. Cover Section
+
+    private var coverSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Обложка шортса", systemImage: "photo.on.rectangle.angled")
+                    .font(.headline)
+                Spacer()
+                if workspace.regeneratingCoverClipIDs.contains(clip.id) {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Генерация…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Button {
+                        Task { await workspace.regenerateCovers(for: clip, settings: settings) }
+                    } label: {
+                        Label("Перегенерировать", systemImage: "photo.badge.arrow.clockwise")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(clip.clipJob == nil)
+                }
+            }
+
+            HStack(alignment: .top, spacing: 14) {
+                Group {
+                    if let coverURL = clip.cover9x16URL {
+                        ClipCoverImage(coverURL: coverURL)
+                    } else {
+                        ZStack {
+                            Color.black.opacity(0.8)
+                            Image(systemName: "photo")
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .aspectRatio(9.0 / 16.0, contentMode: .fit)
+                .frame(height: 150)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.quaternary))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Вертикальная 9:16 — TikTok, Reels и YouTube Shorts. Квадратная 1:1 прикрепляется к Telegram-посту.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let coverURL = clip.cover9x16URL {
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([coverURL])
+                        } label: {
+                            Label("Показать в Finder", systemImage: "folder")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.yellow)
+                    } else {
+                        Text("Обложки появятся после экспорта MP4 или перегенерации.")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(14)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
     }
 
     // MARK: - 1. Hook Style Section

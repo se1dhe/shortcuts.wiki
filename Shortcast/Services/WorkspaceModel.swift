@@ -577,6 +577,7 @@ final class WorkspaceModel {
                     from: transcript,
                     movieTitle: effectiveMovieTitle,
                     movieOverview: movie?.overview,
+                    genres: movie?.genres ?? [],
                     modelManager: modelManager
                 )
                 self.thematicAnalysis = analysis
@@ -628,7 +629,8 @@ final class WorkspaceModel {
                 let arc = try await narrativeDirector.buildArc(
                     from: transcript,
                     concept: concept,
-                    movieTitle: finalMovieTitle
+                    movieTitle: finalMovieTitle,
+                    llmActs: nil
                 )
                 self.stagedArc = arc
                 self.phase = .editingLongformSubtitles
@@ -664,9 +666,10 @@ final class WorkspaceModel {
         _ concept: ThematicConcept,
         confirmedMovieTitle: String? = nil,
         audioSettings: LongformAudioSettings = LongformAudioSettings(),
-        settings: AppSettings
+        settings: AppSettings,
+        modelManager: ModelManager? = nil
     ) {
-        confirmLongformConceptInternal(concept, confirmedMovieTitle: confirmedMovieTitle, audioSettings: audioSettings, settings: settings)
+        confirmLongformConceptInternal(concept, confirmedMovieTitle: confirmedMovieTitle, audioSettings: audioSettings, settings: settings, modelManager: modelManager)
     }
 
     func confirmLongformConcept(
@@ -675,14 +678,15 @@ final class WorkspaceModel {
         backgroundMusicURL: URL? = nil,
         musicVolume: Float = 0.28,
         duckingEnabled: Bool = true,
-        settings: AppSettings
+        settings: AppSettings,
+        modelManager: ModelManager? = nil
     ) {
         let audioSettings = LongformAudioSettings(
             backgroundMusicURL: backgroundMusicURL,
             musicVolume: musicVolume,
             duckingEnabled: duckingEnabled
         )
-        confirmLongformConceptInternal(concept, confirmedMovieTitle: confirmedMovieTitle, audioSettings: audioSettings, settings: settings)
+        confirmLongformConceptInternal(concept, confirmedMovieTitle: confirmedMovieTitle, audioSettings: audioSettings, settings: settings, modelManager: modelManager)
     }
 
     /// Перерендер готового кино-эссе с исправленными субтитрами (сохраняя тот же монтаж сцен и звук)
@@ -787,7 +791,8 @@ final class WorkspaceModel {
         _ concept: ThematicConcept,
         confirmedMovieTitle: String? = nil,
         audioSettings: LongformAudioSettings,
-        settings: AppSettings
+        settings: AppSettings,
+        modelManager: ModelManager? = nil
     ) {
         guard let currentJob = job, let transcript = storedTranscript else { return }
         self.selectedConcept = concept
@@ -833,6 +838,18 @@ final class WorkspaceModel {
 
         pipelineTask = Task {
             do {
+                // Адаптивные LLM-названия актов под фильм и тему; при недоступности LLM — nil и шаблонные дескрипторы
+                let llmActs: [LongformActDescriptor]?
+                if let modelManager {
+                    llmActs = await LongformActNamingService().suggestActDescriptors(
+                        movieTitle: finalMovieTitle,
+                        movieYear: detectedMovie?.year ?? "",
+                        concept: concept,
+                        modelManager: modelManager
+                    )
+                } else {
+                    llmActs = nil
+                }
                 let coordinator = LongformPipelineCoordinator()
                 let result = try await coordinator.buildLongformVideo(
                     sourceURL: currentJob.url,
@@ -840,6 +857,8 @@ final class WorkspaceModel {
                     transcript: transcript,
                     concept: concept,
                     audioSettings: audioSettings,
+                    existingArc: nil,
+                    llmActs: llmActs,
                     workingDirectory: workDir
                 ) { [weak self] frac, step in
                     Task { @MainActor in
@@ -861,7 +880,8 @@ final class WorkspaceModel {
             } catch {
                 if Task.isCancelled { return }
                 self.errorMessage = "Ошибка монтажа длинного ролика: \(error.localizedDescription)"
-                self.phase = .empty
+                // Возвращаем пользователя к выбору темы, а не в пустой DropZone
+                self.phase = .selectingLongformConcept
             }
         }
     }
@@ -885,6 +905,7 @@ final class WorkspaceModel {
                 from: transcript,
                 movieTitle: effectiveTitle,
                 movieOverview: overview,
+                genres: detectedMovie?.genres ?? [],
                 modelManager: modelManager
             )
             self.thematicAnalysis = freshAnalysis
@@ -1046,6 +1067,7 @@ final class WorkspaceModel {
                 clip.antiCopyrightEnabled = settings.antiCopyrightEnabled
                 clip.antiCopyrightPreset = settings.antiCopyrightPreset
                 clip.antiCopyrightConfig = settings.antiCopyrightPreset.config
+                clip.backgroundMusicEnabled = false
 
                 // Instant title & year extraction from source metadata
                 if let meta = job.sourceMetadata {
@@ -1394,6 +1416,7 @@ final class WorkspaceModel {
                 newClip.antiCopyrightEnabled = settings.antiCopyrightEnabled
                 newClip.antiCopyrightPreset = settings.antiCopyrightPreset
                 newClip.antiCopyrightConfig = settings.antiCopyrightPreset.config
+                newClip.backgroundMusicEnabled = false
                 newClip.descriptionMode = .movie
                 let m = self.detectedMovie ?? movie
                 if let m {
@@ -1460,6 +1483,11 @@ final class WorkspaceModel {
                     saveProcessedRecord(for: clip, settings: settings)
                 }
             }
+            // Filter out failed clips or clips that produced no clipJob (Task 1.2)
+            clips.removeAll { clip in
+                if case .failed = clip.stage { return true }
+                return clip.clipJob == nil
+            }
             progressTracker.finish()
             Self.log("pipeline done — \(clips.count) clip(s) in \(Self.elapsed(since: pipelineStart)) total")
         } catch is CancellationError {
@@ -1472,6 +1500,26 @@ final class WorkspaceModel {
             clips = []
             phase = .empty
         }
+    }
+
+    private let sourceVideoRetrimmer: SourceVideoRetrimmingProtocol = SourceVideoRetrimmer()
+
+    /// Retrims an existing short clip by adjusting its [newMovieStart ... newMovieEnd] boundaries
+    /// in the source movie timeline, updating candidate coordinates, re-projecting subtitles,
+    /// cutting the new video segment, and updating the player asset.
+    @discardableResult
+    func retrimClipFromMovie(clip: ShortClip, newMovieStart: Double, newMovieEnd: Double) async throws -> URL {
+        guard let sourceURL = job?.url ?? currentProject?.sourceMovieURL else {
+            throw NSError(domain: "shortcast", code: 404, userInfo: [NSLocalizedDescriptionKey: "Исходный файл фильма не найден."])
+        }
+        let transcript = storedTranscript ?? currentProject?.transcript ?? Transcript(segments: [], language: "ru")
+        return try await sourceVideoRetrimmer.retrimFromMovie(
+            clip: clip,
+            sourceMovieURL: sourceURL,
+            transcript: transcript,
+            newMovieStart: newMovieStart,
+            newMovieEnd: newMovieEnd
+        )
     }
 
     /// Uses the on-device model to read the film title + year out of the source
@@ -1814,6 +1862,90 @@ final class WorkspaceModel {
             if let error = clip.publishError, error.localizedCaseInsensitiveContains("limit") {
                 break
             }
+        }
+    }
+
+    // MARK: - Covers & Essay Thumbnail
+
+    /// IDs of clips currently regenerating covers, so each card/row can show its own spinner.
+    private(set) var regeneratingCoverClipIDs: Set<UUID> = []
+    /// True while the essay YouTube thumbnail is being regenerated.
+    private(set) var isRegeneratingEssayThumbnail = false
+
+    /// Заново генерирует обе обложки шортса (9:16 и 1:1) с текущими настройками,
+    /// обновляет URL на клипе и сохраняет проект.
+    func regenerateCovers(for clip: ShortClip, settings: AppSettings) async {
+        guard clip.clipJob != nil, !regeneratingCoverClipIDs.contains(clip.id) else { return }
+        let movieTitle = clip.detectedMovieTitle.isEmpty
+            ? (detectedMovie?.title ?? job?.effectiveTitle ?? "Фильм")
+            : clip.detectedMovieTitle
+        regeneratingCoverClipIDs.insert(clip.id)
+        defer { regeneratingCoverClipIDs.remove(clip.id) }
+        do {
+            let generator = ShortsCoverGenerator()
+            let covers = try await generator.generateAndSaveCovers(
+                clip: clip, movieTitle: movieTitle, settings: settings)
+            clip.cover9x16URL = covers.storyCoverURL
+            clip.cover1x1URL = covers.feedCoverURL
+            await syncClipCoversToProject(clip)
+        } catch {
+            errorMessage = "Не удалось перегенерировать обложку: \(error.localizedDescription)"
+        }
+    }
+
+    /// Копирует URL обложек клипа в сохранённого кандидата проекта (поиск по id)
+    /// и пишет проект на диск, только если обложки реально появились.
+    func syncClipCoversToProject(_ clip: ShortClip) async {
+        guard var project = currentProject,
+              let index = project.candidates.firstIndex(where: { $0.id == clip.candidate.id })
+        else { return }
+        let persisted = project.candidates[index]
+        guard persisted.cover9x16URL != clip.cover9x16URL || persisted.cover1x1URL != clip.cover1x1URL,
+              clip.cover9x16URL != nil || clip.cover1x1URL != nil
+        else { return }
+        project.candidates[index].cover9x16URL = clip.cover9x16URL
+        project.candidates[index].cover1x1URL = clip.cover1x1URL
+        currentProject = project
+        try? await filmProjectService.saveProject(project)
+    }
+
+    /// Заново создаёт кинематографическую обложку YouTube для готового эссе по тем же
+    /// актам и концепту; прежний файл обложки перезаписывается, проект сохраняется.
+    func regenerateEssayThumbnail() async {
+        guard !isRegeneratingEssayThumbnail else { return }
+        guard let result = longformResult ?? currentProject?.longformResult else { return }
+        guard let sourceURL = job?.url ?? currentProject?.sourceMovieURL else {
+            errorMessage = "Не найден исходный файл фильма — не удалось перегенерировать обложку."
+            return
+        }
+        let concept = currentProject?.selectedConcept ?? result.arc.concept
+        let outputURL = result.thumbnailURL ?? result.outputURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("thumbnail_\(concept.word.lowercased())_\(UUID().uuidString.prefix(6)).jpg")
+
+        isRegeneratingEssayThumbnail = true
+        defer { isRegeneratingEssayThumbnail = false }
+        do {
+            let generator = LongformThumbnailGenerator()
+            let thumbnailURL = try await generator.generateThumbnail(
+                sourceAsset: AVURLAsset(url: sourceURL),
+                segments: result.arc.segments,
+                concept: concept,
+                movieTitle: result.arc.movieTitle,
+                outputURL: outputURL)
+            let updated = LongformBuildResult(
+                outputURL: result.outputURL,
+                arc: result.arc,
+                metadata: result.metadata,
+                duration: result.duration,
+                thumbnailURL: thumbnailURL)
+            longformResult = updated
+            currentProject?.longformResult = updated
+            if let project = currentProject {
+                try? await filmProjectService.saveProject(project)
+            }
+        } catch {
+            errorMessage = "Не удалось перегенерировать обложку эссе: \(error.localizedDescription)"
         }
     }
 

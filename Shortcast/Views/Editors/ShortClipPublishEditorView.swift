@@ -7,6 +7,7 @@ struct ShortClipPublishEditorView: View {
 
     @Bindable var clip: ShortClip
     @Environment(AppSettings.self) private var settings
+    @Environment(WorkspaceModel.self) private var workspace
 
     @State private var publishPlatforms: Set<SocialPlatform> = Set(SocialPlatform.allCases)
     @State private var showBrowserPublish = false
@@ -252,6 +253,6 @@ struct ShortClipPublishEditorView: View {
     }
 
     private func downloadClip() {
-        ClipExportHelper.downloadClip(clip, settings: settings)
+        ClipExportHelper.downloadClip(clip, settings: settings, workspace: workspace)
     }
 }

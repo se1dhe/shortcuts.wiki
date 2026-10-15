@@ -83,7 +83,7 @@ struct FilmProject: Identifiable, Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, sourceMovieURL, movieFileName, movieTitle, movieYear, durationSeconds, fileSizeBytes
         case tmdbMetadata, transcript, scenes, discoveredConcepts, thematicAnalysis, selectedConcept
-        case candidates, createdAt, updatedAt
+        case longformResult, candidates, createdAt, updatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -104,7 +104,7 @@ struct FilmProject: Identifiable, Codable, Sendable {
         candidates = try container.decode([ClipCandidate].self, forKey: .candidates)
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
-        longformResult = nil
+        longformResult = try container.decodeIfPresent(LongformBuildResult.self, forKey: .longformResult)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -122,6 +122,7 @@ struct FilmProject: Identifiable, Codable, Sendable {
         try container.encode(discoveredConcepts, forKey: .discoveredConcepts)
         try container.encodeIfPresent(thematicAnalysis, forKey: .thematicAnalysis)
         try container.encodeIfPresent(selectedConcept, forKey: .selectedConcept)
+        try container.encodeIfPresent(longformResult, forKey: .longformResult)
         try container.encode(candidates, forKey: .candidates)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(updatedAt, forKey: .updatedAt)

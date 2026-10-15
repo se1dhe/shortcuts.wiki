@@ -9,6 +9,9 @@ struct ShortClipLivePhoneView: View {
     var seekTime: Double? = nil
     var showPlatformChrome: Bool = false
     var activePlatform: SocialPlatform = .tiktok
+    var isMuted: Bool = true
+    var snippetRange: ClosedRange<Double>? = nil
+    var onSnippetCompleted: (() -> Void)? = nil
 
     var body: some View {
         GeometryReader { geo in
@@ -47,7 +50,10 @@ struct ShortClipLivePhoneView: View {
                     gravity: .resizeAspect,
                     trimStart: clip.trimStartSeconds,
                     trimEnd: clip.trimEndSeconds,
-                    seekTime: seekTime
+                    seekTime: seekTime,
+                    isMuted: isMuted,
+                    snippetRange: snippetRange,
+                    onSnippetCompleted: onSnippetCompleted
                 )
             } else {
                 VStack(spacing: 8) {

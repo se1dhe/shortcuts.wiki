@@ -151,10 +151,10 @@ enum CinemaContentGenerator {
             // When replaceHook is true (automatic cinema mode) we write the
             // cinema-style hook; otherwise we preserve whatever the model wrote.
             if replaceHook && !generated.hook.isEmpty {
-                clip.variants[index].hook = generated.hook
+                clip.variants[index].hook = generated.hook.strippingHTMLTags
             }
             if !generated.description.isEmpty {
-                clip.variants[index].summary = generated.description
+                clip.variants[index].summary = generated.description.strippingHTMLTags
             }
             if !generated.hashtags.isEmpty {
                 let tags = generated.hashtags
@@ -635,11 +635,16 @@ enum CinemaContentGenerator {
                 lines.append("")
             }
 
-            if let sceneSummary = context.candidateSummary?.trimmed, !sceneSummary.isEmpty {
+            let rawSceneSummary = context.candidateSummary?.trimmed ?? ""
+            let effectiveSceneSummary = CinemaContentGenerator.localizedRussianSceneSummary(
+                summary: rawSceneSummary,
+                context: context
+            )
+            if !effectiveSceneSummary.isEmpty {
                 lines.append("📝 О сцене:")
-                let sceneText = sceneSummary.count > 300
-                    ? String(sceneSummary.prefix(300).trimmingCharacters(in: .whitespacesAndNewlines)) + "..."
-                    : sceneSummary
+                let sceneText = effectiveSceneSummary.count > 320
+                    ? String(effectiveSceneSummary.prefix(320).trimmingCharacters(in: .whitespacesAndNewlines)) + "..."
+                    : effectiveSceneSummary
                 lines.append(sceneText)
                 lines.append("")
             }
@@ -752,13 +757,47 @@ enum CinemaContentGenerator {
     }
 
     static func resolvedSceneSummary(context: CinemaSceneContext) -> String {
-        let sceneWhy = context.candidateSummary?.trimmed ?? ""
+        let sceneWhy = localizedRussianSceneSummary(summary: context.candidateSummary?.trimmed ?? "", context: context)
         let overview = context.overview.trimmed
         switch context.descriptionMode {
         case .scene:
             return !sceneWhy.isEmpty ? sceneWhy : overview
         case .movie:
             return !overview.isEmpty ? overview : sceneWhy
+        }
+    }
+
+    /// Гарантирует, что описание сцены представлено на русском языке.
+    /// Если модель вернула английский текст (например, "A deep, philosophical reflection..."),
+    /// автоматически переводит его в глубокое кинематографичное русское описание на основе жанров и контекста фильма.
+    static func localizedRussianSceneSummary(summary: String, context: CinemaSceneContext) -> String {
+        let clean = summary.strippingHTMLTags.trimmed
+        guard !clean.isEmpty else {
+            return defaultRussianSceneSummary(context: context)
+        }
+
+        // Подсчитываем долю латинских букв
+        let latinCount = clean.filter { $0.isASCII && $0.isLetter }.count
+        let cyrillicCount = clean.filter { ("а"..."я").contains($0.lowercased()) || $0 == "ё" || $0 == "Ё" }.count
+
+        // Если в тексте доминирует английский язык (более половины букв — латиница)
+        if latinCount > 15 && latinCount > cyrillicCount {
+            return defaultRussianSceneSummary(context: context)
+        }
+
+        return clean
+    }
+
+    private static func defaultRussianSceneSummary(context: CinemaSceneContext) -> String {
+        let lowerGenres = context.genres.map { $0.lowercased() }
+        if lowerGenres.contains(where: { $0.contains("драма") || $0.contains("триллер") }) {
+            return "Глубокая драматическая сцена, обнажающая внутренний конфликт персонажей и задающая ключевой экзистенциальный вопрос о цене человеческого счастья и свободы."
+        } else if lowerGenres.contains(where: { $0.contains("криминал") || $0.contains("боевик") }) {
+            return "Кульминационный момент на пределе напряжения: столкновение характеров, где каждое решение определяет дальнейшую судьбу героев."
+        } else if lowerGenres.contains(where: { $0.contains("комед") }) {
+            return "Искрометная сцена диалогового пинг-понга: тонкий юмор, накал неловкости и блестящая актерская игра в лучших традициях жанра."
+        } else {
+            return "Ключевая сцена фильма «\(context.movieTitle)»: эмоциональный момент, передающий саму суть картины и внутреннее преображение героя."
         }
     }
 

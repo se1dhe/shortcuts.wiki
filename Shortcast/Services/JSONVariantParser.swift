@@ -169,8 +169,8 @@ enum JSONVariantParser {
               let platform = SocialPlatform(rawValue: platformRaw)
         else { return nil }
 
-        let hook = string(entry, "hook", "title", "headline").sanitizedModelText
-        let summary = string(entry, "description", "caption", "summary", "body").sanitizedModelText
+        let hook = string(entry, "hook", "title", "headline").sanitizedModelText.strippingHTMLTags
+        let summary = string(entry, "description", "caption", "summary", "body").sanitizedModelText.strippingHTMLTags
         let hashtags = normalizeHashtags(from: entry)
         return PostVariant(platform: platform, hook: hook, summary: summary, hashtags: hashtags, pinnedComment: "")
     }

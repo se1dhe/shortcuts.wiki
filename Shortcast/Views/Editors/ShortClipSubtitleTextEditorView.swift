@@ -10,6 +10,8 @@ struct ShortClipSubtitleTextEditorView: View {
     @State private var searchText = ""
     @State private var activeSeekTime: Double? = nil
     @State private var selectedSegmentId: UUID? = nil
+    @State private var playingSegmentId: UUID? = nil
+    @State private var activeSnippetRange: ClosedRange<Double>? = nil
 
     private var filteredSegments: [SubtitleSegment] {
         if searchText.trimmed.isEmpty {
@@ -153,17 +155,24 @@ struct ShortClipSubtitleTextEditorView: View {
 
                 Spacer()
 
-                // Кнопка перемотки плеера к этой фразе
+                // Кнопка воспроизведения отрывка этой фразы со звуком
                 Button {
-                    activeSeekTime = segment.start
-                    selectedSegmentId = segment.id
+                    if playingSegmentId == segment.id {
+                        playingSegmentId = nil
+                        activeSnippetRange = nil
+                    } else {
+                        selectedSegmentId = segment.id
+                        playingSegmentId = segment.id
+                        activeSeekTime = segment.start
+                        activeSnippetRange = segment.start...segment.end
+                    }
                 } label: {
-                    Image(systemName: "play.circle.fill")
+                    Image(systemName: playingSegmentId == segment.id ? "pause.circle.fill" : "play.circle.fill")
                         .font(.body)
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(playingSegmentId == segment.id ? Color.green : Color.accentColor)
                 }
                 .buttonStyle(.plain)
-                .help("Воспроизвести с этой секунды")
+                .help(playingSegmentId == segment.id ? "Приостановить воспроизведение" : "Воспроизвести реплику со звуком")
 
                 // Кнопка удаления фразы
                 Button {
@@ -277,9 +286,28 @@ struct ShortClipSubtitleTextEditorView: View {
             ShortClipLivePhoneView(
                 clip: clip,
                 seekTime: activeSeekTime,
-                showPlatformChrome: false
+                showPlatformChrome: false,
+                isMuted: activeSnippetRange == nil,
+                snippetRange: activeSnippetRange,
+                onSnippetCompleted: {
+                    playingSegmentId = nil
+                    activeSnippetRange = nil
+                }
             )
             .frame(maxHeight: 460)
+
+            if playingSegmentId != nil {
+                HStack(spacing: 6) {
+                    Image(systemName: "speaker.wave.2.fill")
+                        .foregroundStyle(.green)
+                    Text("Воспроизведение реплики со звуком…")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.green)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.green.opacity(0.14), in: Capsule())
+            }
 
             // Инспектор выделенной реплики
             if let curr = selectedSegment {

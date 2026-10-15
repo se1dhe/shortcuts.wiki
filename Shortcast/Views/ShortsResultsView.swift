@@ -21,6 +21,13 @@ struct ShortsResultsView: View {
     @State private var viewMode: ViewMode = .grid
     private let columns = [GridItem(.adaptive(minimum: 280, maximum: 380), spacing: 20)]
 
+    var displayClips: [ShortClip] {
+        workspace.clips.filter { clip in
+            if case .failed = clip.stage { return false }
+            return clip.clipJob != nil
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -126,8 +133,8 @@ struct ShortsResultsView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 HStack(spacing: 8) {
-                    statChip("\(workspace.clips.count) shorts", "rectangle.stack")
-                    if let lang = workspace.clips.compactMap(\.detectedLanguage).first {
+                    statChip("\(displayClips.count) shorts", "rectangle.stack")
+                    if let lang = displayClips.compactMap(\.detectedLanguage).first {
                         statChip(lang.uppercased(), "globe")
                     }
                     statChip("\(workspace.approvedReadyCount) approved", "checkmark.circle")
@@ -190,7 +197,7 @@ struct ShortsResultsView: View {
         case .grid:
             gridView
         case .table:
-            ShortsTableView(clips: workspace.clips)
+            ShortsTableView(clips: displayClips)
         case .compare:
             batchCompareView
         }
@@ -198,7 +205,7 @@ struct ShortsResultsView: View {
 
     private var gridView: some View {
         Group {
-            if workspace.clips.isEmpty {
+            if displayClips.isEmpty {
                 ContentUnavailableView {
                     Label("Шортсы не найдены", systemImage: "scissors")
                 } description: {
@@ -217,7 +224,7 @@ struct ShortsResultsView: View {
             } else {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 18) {
-                        ForEach(workspace.clips) { clip in
+                        ForEach(displayClips) { clip in
                             ShortClipTile(clip: clip)
                         }
                     }
@@ -231,7 +238,7 @@ struct ShortsResultsView: View {
     private var batchCompareView: some View {
         ScrollView(.horizontal, showsIndicators: true) {
             HStack(spacing: 20) {
-                ForEach(Array(workspace.clips.enumerated()), id: \.element.id) { index, clip in
+                ForEach(Array(displayClips.enumerated()), id: \.element.id) { index, clip in
                     BatchCompareCard(index: index, clip: clip)
                 }
             }

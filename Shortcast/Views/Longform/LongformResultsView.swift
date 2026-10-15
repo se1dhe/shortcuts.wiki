@@ -111,8 +111,9 @@ struct LongformResultsView: View {
                 HStack(spacing: 8) {
                     ForEach(result.arc.acts) { act in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(act.type.rawValue)
+                            Text(act.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? act.type.rawValue : act.title)
                                 .font(.caption2.weight(.bold))
+                                .lineLimit(2)
                                 .foregroundStyle(.primary)
                             Text(formatDuration(act.duration))
                                 .font(.caption2)
@@ -204,6 +205,8 @@ struct LongformResultsView: View {
                         // 0. Кинематографическая обложка (YouTube Thumbnail 1920x1080 в стиле @prrodan)
                         if let thumbURL = result.thumbnailURL, let nsImage = NSImage(contentsOf: thumbURL) {
                             thumbnailCard(image: nsImage, fileURL: thumbURL)
+                        } else {
+                            thumbnailPlaceholderCard
                         }
 
                         // 1. Заголовок
@@ -406,6 +409,42 @@ struct LongformResultsView: View {
         }
     }
 
+    /// Кнопка повторной генерации обложки YouTube по тем же актам и концепту эссе.
+    private var regenerateThumbnailButton: some View {
+        Button {
+            Task { await workspace.regenerateEssayThumbnail() }
+        } label: {
+            Label(workspace.isRegeneratingEssayThumbnail ? "Генерация…" : "Перегенерировать",
+                  systemImage: "photo.badge.arrow.clockwise")
+                .font(.caption)
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.yellow)
+        .disabled(workspace.isRegeneratingEssayThumbnail)
+        .help("Заново создать обложку 1920×1080 по монтажу и концепту текущего эссе")
+    }
+
+    /// Заглушка, когда пайплайн не оставил обложку: даёт сгенерировать её вручную.
+    private var thumbnailPlaceholderCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Обложка YouTube (1920×1080)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                regenerateThumbnailButton
+            }
+
+            Text("Обложка не была создана при сборке. Нажмите «Перегенерировать», чтобы сгенерировать её заново.")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.06)))
+    }
+
     private func thumbnailCard(image: NSImage, fileURL: URL) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -432,6 +471,8 @@ struct LongformResultsView: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.yellow)
+
+                regenerateThumbnailButton
             }
 
             Image(nsImage: image)
@@ -495,11 +536,20 @@ struct LongformResultsView: View {
     }
 
     private func exportFile() {
-        let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [.mpeg4Movie]
-        savePanel.nameFieldStringValue = result.outputURL.lastPathComponent
-        if savePanel.runModal() == .OK, let target = savePanel.url {
-            try? FileManager.default.copyItem(at: result.outputURL, to: target)
+        _ = try? MovieExportManager.autoExportEssay(
+            renderedURL: result.outputURL,
+            movieTitle: result.arc.movieTitle,
+            conceptWord: result.arc.concept.word,
+            settings: settings,
+            revealInFinder: true
+        )
+        if let thumbURL = result.thumbnailURL, let data = try? Data(contentsOf: thumbURL) {
+            _ = try? MovieExportManager.autoExportCover(
+                imageData: data,
+                fileName: "Cover — \(result.arc.concept.word).jpg",
+                movieTitle: result.arc.movieTitle,
+                settings: settings
+            )
         }
     }
 }

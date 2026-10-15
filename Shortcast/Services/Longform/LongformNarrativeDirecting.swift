@@ -3,10 +3,12 @@ import Foundation
 /// Протокол режиссера сквозной 4-актной драматургической арки для длинного ролика
 protocol LongformNarrativeDirecting: Sendable {
     /// Строит 4-актную арку сцен из полного транскрипта фильма с целевой длительностью (7-10 мин / 420-600с)
+    /// - Parameter llmActs: адаптивные LLM-названия актов; при nil или невалидных данных используются шаблонные дескрипторы
     func buildArc(
         from transcript: Transcript,
         concept: ThematicConcept,
         movieTitle: String,
-        targetDuration: Double
+        targetDuration: Double,
+        llmActs: [LongformActDescriptor]?
     ) async throws -> LongformNarrativeArc
 }

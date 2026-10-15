@@ -33,8 +33,8 @@ struct PromoOverlayPreview: View {
 
     @ViewBuilder
     private func icon(_ h: CGFloat) -> some View {
-        if NSImage(named: "BotAvatar") != nil {
-            Image("BotAvatar")
+        if NSImage(named: "TelonyxLogo") != nil {
+            Image("TelonyxLogo")
                 .resizable()
                 .aspectRatio(contentMode: .fill)
                 .frame(width: h * 0.66, height: h * 0.66)

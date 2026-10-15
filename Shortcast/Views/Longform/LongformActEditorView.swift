@@ -367,8 +367,12 @@ struct LongformActEditorView: View {
                             Text("•")
                                 .foregroundStyle(.secondary)
 
-                            Text(act.title)
-                                .font(.headline)
+                            TextField("Название акта", text: Binding(
+                                get: { editedActs[actIndex].title },
+                                set: { editedActs[actIndex].title = $0 }
+                            ))
+                            .textFieldStyle(.plain)
+                            .font(.headline)
                         }
 
                         Text(act.dramaticBeat)

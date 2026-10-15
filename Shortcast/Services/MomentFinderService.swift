@@ -529,7 +529,8 @@ final class MomentFinderService {
     func analyzeThematicCore(
         transcriptSample: String,
         movieTitle: String,
-        movieOverview: String? = nil
+        movieOverview: String? = nil,
+        genres: [String] = []
     ) async -> ThematicAnalysisResult? {
         guard let container else {
             Self.log("analyzeThematicCore skipped: no model loaded")
@@ -549,7 +550,7 @@ final class MomentFinderService {
         params.maxKVSize = s.maxKVSize
         params.kvBits = s.kvBits
 
-        let instructions = LongformThematicService.thematicSystemPrompt(movieTitle: movieTitle)
+        let instructions = LongformThematicService.thematicSystemPrompt(movieTitle: movieTitle, genres: genres)
 
         let session = ChatSession(
             container,
@@ -558,14 +559,16 @@ final class MomentFinderService {
             additionalContext: ["enable_thinking": false])
 
         var promptParts: [String] = ["Фильм: «\(movieTitle)»"]
+        if !genres.isEmpty {
+            promptParts.append("Жанры: \(genres.joined(separator: ", "))")
+        }
         if let overview = movieOverview?.trimmingCharacters(in: .whitespacesAndNewlines), !overview.isEmpty {
             promptParts.append("Синопсис/сюжет фильма:\n\"\"\"\n\(overview)\n\"\"\"")
         }
-        // Отправляем ВЕСЬ сжатый транскрипт. Безопасный лимит ~40k символов
-        // (~35k токенов) покрывает префилл Qwen. Для очень длинных фильмов
-        // прореживаем строки равномерно по всей хронологии, а не обрезаем хвост,
-        // чтобы сохранить покрытие всех актов.
-        let maxContextChars = 40_000
+        // Безопасный лимит ~15k символов (~6-8k токенов для русского текста Qwen)
+        // гарантирует удержание в пределах maxKVSize: 8192 токенов.
+        // Для очень длинных фильмов прореживаем строки равномерно по всей хронологии.
+        let maxContextChars = 15_000
         let fullDialogueSample: String
         if sample.count <= maxContextChars {
             fullDialogueSample = sample
@@ -577,6 +580,7 @@ final class MomentFinderService {
             fullDialogueSample = String(sampled.joined(separator: "\n").prefix(maxContextChars))
             Self.log("analyzeThematicCore: transcript \(sample.count) chars > \(maxContextChars), downsampled to \(fullDialogueSample.count) chars (step \(step))")
         }
+        Self.log("analyzeThematicCore: sending \(fullDialogueSample.count) chars to LLM (limit \(maxContextChars)), genres: \(genres)")
         promptParts.append("Срез ключевых диалогов фильма (хронологически по всему сюжету):\n\"\"\"\n\(fullDialogueSample)\n\"\"\"")
         promptParts.append("Выбери ОДНУ ГЛАВНУЮ тему эссе (primaryConcept), подробно обоснуй выбор (aiReasoning) и предложи альтернативные грани (alternativeConcepts). Верни СТРОГО валидный JSON-объект:")
         let userPrompt = promptParts.joined(separator: "\n\n")
@@ -589,7 +593,63 @@ final class MomentFinderService {
             Self.log("analyzeThematicCore output (\(raw.count) chars)")
             return LongformThematicService.parseThematicAnalysis(from: raw)
         } catch {
-            Self.log("analyzeThematicCore failed: \(error.localizedDescription)")
+            Self.log("analyzeThematicCore FAILED: \(type(of: error)) — \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Генерирует адаптивные названия и драматургические задачи 4 актов кино-эссе под тему фильма
+    func analyzeActDescriptors(
+        movieTitle: String,
+        movieYear: String = "",
+        concept: ThematicConcept
+    ) async -> [LongformActDescriptor]? {
+        guard let container else {
+            Self.log("analyzeActDescriptors skipped: no model loaded")
+            return nil
+        }
+
+        let s = profile.sampling
+        var params = GenerateParameters(
+            maxTokens: 768,
+            temperature: 0.4,
+            topP: s.topP,
+            topK: s.topK,
+            minP: s.minP,
+            repetitionPenalty: s.repetitionPenalty)
+        params.maxKVSize = s.maxKVSize
+        params.kvBits = s.kvBits
+
+        let instructions = LongformActNamingService.actNamingSystemPrompt(
+            movieTitle: movieTitle,
+            movieYear: movieYear,
+            concept: concept
+        )
+
+        let session = ChatSession(
+            container,
+            instructions: instructions,
+            generateParameters: params,
+            additionalContext: ["enable_thinking": false])
+
+        var promptParts: [String] = []
+        let year = movieYear.trimmingCharacters(in: .whitespacesAndNewlines)
+        promptParts.append(year.isEmpty ? "Фильм: «\(movieTitle)»" : "Фильм: «\(movieTitle)» (\(year))")
+        promptParts.append("Тема эссе: «\(concept.word)»")
+        promptParts.append("Слоган: \(concept.tagline)")
+        promptParts.append("Философский тезис: \(concept.philosophicalPremise)")
+        promptParts.append("Придумай названия и драматургические задачи для 4 актов. Верни СТРОГО валидный JSON-массив из 4 объектов:")
+        let userPrompt = promptParts.joined(separator: "\n\n")
+
+        do {
+            var raw = ""
+            for try await chunk in session.streamResponse(to: userPrompt) {
+                raw += chunk
+            }
+            Self.log("analyzeActDescriptors output (\(raw.count) chars)")
+            return LongformActNamingService.parseActDescriptors(from: raw)
+        } catch {
+            Self.log("analyzeActDescriptors FAILED: \(type(of: error)) — \(error.localizedDescription)")
             return nil
         }
     }
@@ -1020,7 +1080,7 @@ enum MomentJSONParser {
             start: start,
             end: end,
             why: string(entry, "why", "reason", "rationale"),
-            hook: string(entry, "hook", "title", "headline"),
+            hook: string(entry, "hook", "title", "headline").strippingHTMLTags,
             overlay: string(entry, "overlay", "onscreen", "caption"))
 
         if let captions = entry["captions"] ?? entry["posts"] {

@@ -34,6 +34,13 @@ enum ThumbnailLayoutMode: Sendable {
     case centerBottomFallback
 }
 
+/// Детектированное лицо кадра с опциональным принтом для сопоставления с главным героем
+private struct DetectedFace: Sendable {
+    let box: CGRect
+    let area: CGFloat
+    let print: FaceFeaturePrint?
+}
+
 /// Сервис умного подбора и скоринга кадров через Apple Vision (SOLID: Single Responsibility)
 final class LongformThumbnailCandidateSelector: Sendable {
 
@@ -41,10 +48,11 @@ final class LongformThumbnailCandidateSelector: Sendable {
     func selectBestCandidate(
         sourceAsset: AVURLAsset,
         segments: [TimeSegment],
-        renderSize: CGSize = CGSize(width: 1920, height: 1080)
+        renderSize: CGSize = CGSize(width: 1920, height: 1080),
+        protagonistPrint: FaceFeaturePrint? = nil
     ) async throws -> ThumbnailCandidateFrame {
         let candidateTimes = generateCandidateTimestamps(segments: segments, sourceAsset: sourceAsset)
-        
+
         let generator = AVAssetImageGenerator(asset: sourceAsset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = renderSize
@@ -60,19 +68,33 @@ final class LongformThumbnailCandidateSelector: Sendable {
             }
 
             let luminance = calculateAverageLuminance(of: cgImage)
-            
+
             // Если кадр полностью черный (склейка в темноту) или выбелен - отсекаем
             if luminance < 0.05 {
                 continue
             }
 
-            let (bestFaceBox, faceCount) = detectFaces(in: cgImage)
+            let faces = detectFaces(in: cgImage, needsPrints: protagonistPrint != nil)
+            let bestFaceBox = faces.first?.box
+
+            var protagonistMatched = false
+            var allFacesDistant = false
+            if let protagonistPrint {
+                let distances = faces.compactMap { $0.print?.distance(to: protagonistPrint) }
+                protagonistMatched = distances.contains { Double($0) < Double(ProtagonistFaceService.samePersonDistanceThreshold) }
+                allFacesDistant = !distances.isEmpty && distances.allSatisfy {
+                    Double($0) > Double(ProtagonistFaceService.samePersonDistanceThreshold) * 1.5
+                }
+            }
+
             let score = scoreCandidate(
                 time: timeSec,
                 luminance: luminance,
                 bestFaceBox: bestFaceBox,
-                faceCount: faceCount,
-                candidateTimes: candidateTimes
+                faceCount: faces.count,
+                candidateTimes: candidateTimes,
+                protagonistMatched: protagonistMatched,
+                allFacesDistant: allFacesDistant
             )
 
             scoredCandidates.append(
@@ -139,27 +161,25 @@ final class LongformThumbnailCandidateSelector: Sendable {
         return times
     }
 
-    /// Детекция лиц через Apple Vision Framework
-    private func detectFaces(in cgImage: CGImage) -> (bestFaceBox: CGRect?, faceCount: Int) {
+    /// Детекция лиц через Apple Vision Framework (+ принты крупнейших лиц для сопоставления с главным героем)
+    private func detectFaces(in cgImage: CGImage, needsPrints: Bool) -> [DetectedFace] {
         let request = VNDetectFaceRectanglesRequest()
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         try? handler.perform([request])
 
-        let faces = request.results ?? []
-        guard !faces.isEmpty else { return (nil, 0) }
+        let faces = (request.results ?? [])
+            .sorted { ($0.boundingBox.width * $0.boundingBox.height) > ($1.boundingBox.width * $1.boundingBox.height) }
 
-        var bestFace: VNFaceObservation? = nil
-        var maxArea: CGFloat = 0.0
-
-        for f in faces {
-            let area = f.boundingBox.width * f.boundingBox.height
-            if area > maxArea {
-                maxArea = area
-                bestFace = f
+        return faces.prefix(4).map { face in
+            let box = face.boundingBox
+            let print: FaceFeaturePrint?
+            if needsPrints, let crop = ProtagonistFaceService.cropFace(from: cgImage, box: box) {
+                print = ProtagonistFaceService.featurePrint(for: crop)
+            } else {
+                print = nil
             }
+            return DetectedFace(box: box, area: box.width * box.height, print: print)
         }
-
-        return (bestFace?.boundingBox, faces.count)
     }
 
     /// Оценка кадра для кинематографической обложки YouTube
@@ -168,7 +188,9 @@ final class LongformThumbnailCandidateSelector: Sendable {
         luminance: Double,
         bestFaceBox: CGRect?,
         faceCount: Int,
-        candidateTimes: [Double]
+        candidateTimes: [Double],
+        protagonistMatched: Bool = false,
+        allFacesDistant: Bool = false
     ) -> Double {
         var score: Double = 0.0
 
@@ -194,12 +216,24 @@ final class LongformThumbnailCandidateSelector: Sendable {
                 score += 150.0 // Лицо по центру
             }
 
-            // Одиночный портрет главного героя предпочтительнее массовки
+            // Одиночный крупный план главного героя ценится выше всего!
             if faceCount == 1 {
-                score += 120.0
+                score += 450.0
             } else if faceCount == 2 {
-                score += 50.0
+                score += 80.0
+            } else {
+                score -= 300.0 // Массовка отвлекает
             }
+
+            // Сопоставление с лицом главного героя фильма (on-device кластеризация Vision)
+            if protagonistMatched {
+                score += 300.0
+            } else if allFacesDistant && area >= 0.035 {
+                score -= 100.0 // Крупный план второстепенного персонажа — не подходит для обложки
+            }
+        } else {
+            // На обложке эссе ОБЯЗАН быть главный герой! Без лица кадр строго штрафуется.
+            score -= 1500.0
         }
 
         // 2. Оценка яркости и контраста (избегаем слишком темных или пересвеченных кадров)
@@ -542,7 +576,126 @@ final class LongformThumbnailComposer: Sendable {
         let hookRect = CGRect(x: textX, y: baseY - 15.0, width: textMaxW, height: max(measuredRect.height + 20.0, 160.0))
         hookStr.draw(in: hookRect)
 
+        // 5. Фирменный логотип канала TELONYX в верхнем углу обложки
+        drawChannelBranding(
+            context: context,
+            renderSize: renderSize,
+            layoutMode: layoutMode,
+            accentColor: accentColor
+        )
+
         NSGraphicsContext.restoreGraphicsState()
+    }
+
+    /// Отрисовка фирменного логотипа и бейджа канала TELONYX в углу обложки
+    private func drawChannelBranding(
+        context: CGContext,
+        renderSize: CGSize,
+        layoutMode: ThumbnailLayoutMode,
+        accentColor: NSColor
+    ) {
+        let blockW: CGFloat = 264.0
+        let blockH: CGFloat = 52.0
+        let blockMarginX: CGFloat = 90.0
+        let blockMarginY: CGFloat = 70.0
+
+        let blockX: CGFloat
+        switch layoutMode {
+        case .leftTextRightFace:
+            blockX = blockMarginX
+        case .rightTextLeftFace:
+            blockX = renderSize.width - blockW - blockMarginX
+        case .centerBottomFallback:
+            blockX = (renderSize.width - blockW) / 2.0
+        }
+        let blockCY = renderSize.height - blockH / 2.0 - blockMarginY
+
+        // Круглая эмблема логотипа (кроп в круг с золотым кольцом)
+        let emblemD: CGFloat = 100.0
+        let captionGap: CGFloat = 18.0
+        let captionW: CGFloat = 128.0
+
+        let emblemRect: CGRect
+        let captionRect: CGRect
+        let captionAlignment: NSTextAlignment
+        switch layoutMode {
+        case .leftTextRightFace:
+            emblemRect = CGRect(x: blockX, y: blockCY - emblemD / 2.0, width: emblemD, height: emblemD)
+            captionRect = CGRect(x: emblemRect.maxX + captionGap, y: blockCY - blockH / 2.0, width: captionW, height: blockH)
+            captionAlignment = .left
+        case .rightTextLeftFace:
+            emblemRect = CGRect(x: blockX + blockW - emblemD, y: blockCY - emblemD / 2.0, width: emblemD, height: emblemD)
+            captionRect = CGRect(x: emblemRect.minX - captionGap - captionW, y: blockCY - blockH / 2.0, width: captionW, height: blockH)
+            captionAlignment = .right
+        case .centerBottomFallback:
+            emblemRect = CGRect(x: blockX + (blockW - emblemD) / 2.0, y: blockCY - emblemD / 2.0, width: emblemD, height: emblemD)
+            captionRect = .zero
+            captionAlignment = .center
+        }
+
+        // Мягкая тень вместо прежней стеклянной подложки
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.5)
+        shadow.shadowBlurRadius = 16.0
+        shadow.shadowOffset = NSSize(width: 0.0, height: -2.0)
+        shadow.set()
+        NSColor(calibratedRed: 0.05, green: 0.05, blue: 0.07, alpha: 0.9).setFill()
+        NSBezierPath(ovalIn: emblemRect).fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSGraphicsContext.saveGraphicsState()
+        let clipPath = NSBezierPath(ovalIn: emblemRect)
+        clipPath.addClip()
+
+        if let logoImg = NSImage(named: "TelonyxLogo") {
+            logoImg.draw(in: emblemRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        } else {
+            NSColor(calibratedRed: 0.05, green: 0.05, blue: 0.07, alpha: 0.9).setFill()
+            clipPath.fill()
+            let tAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 40.0, weight: .bold),
+                .foregroundColor: accentColor
+            ]
+            let tStr = NSAttributedString(string: "T", attributes: tAttrs)
+            let tSize = tStr.size()
+            tStr.draw(at: NSPoint(
+                x: emblemRect.midX - tSize.width / 2.0,
+                y: emblemRect.midY - tSize.height / 2.0
+            ))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        // Золотое кольцо вокруг эмблемы
+        let ringPath = NSBezierPath(ovalIn: emblemRect.insetBy(dx: 0.8, dy: 0.8))
+        accentColor.setStroke()
+        ringPath.lineWidth = 1.8
+        ringPath.stroke()
+
+        // Компактная подпись рядом с эмблемой (слово уже есть внутри логотипа)
+        if layoutMode != .centerBottomFallback {
+            let titleParagraph = NSMutableParagraphStyle()
+            titleParagraph.alignment = captionAlignment
+            let titleAttrs: [NSAttributedString.Key: Any] = [
+                .font: SubtitleRenderer.resolveFont(name: "RussoOne-Regular", size: 16.0, fallback: .bold),
+                .foregroundColor: NSColor.white,
+                .kern: 2.2,
+                .paragraphStyle: titleParagraph
+            ]
+            let titleStr = NSAttributedString(string: "TELONYX", attributes: titleAttrs)
+            titleStr.draw(in: CGRect(x: captionRect.minX, y: captionRect.maxY - 26.0, width: captionRect.width, height: 20.0))
+
+            let subParagraph = NSMutableParagraphStyle()
+            subParagraph.alignment = captionAlignment
+            let subAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold),
+                .foregroundColor: accentColor,
+                .kern: 1.8,
+                .paragraphStyle: subParagraph
+            ]
+            let subStr = NSAttributedString(string: "CINEMA ESSAY", attributes: subAttrs)
+            subStr.draw(in: CGRect(x: captionRect.minX, y: captionRect.minY + 2.0, width: captionRect.width, height: 14.0))
+        }
     }
 }
 
@@ -575,15 +728,18 @@ final class LongformThumbnailGenerator: LongformThumbnailGeneratingProtocol, Sen
     private let candidateSelector: LongformThumbnailCandidateSelector
     private let composer: LongformThumbnailComposer
     private let exporter: LongformThumbnailExporter
+    private let protagonistService: ProtagonistFaceService
 
     init(
         candidateSelector: LongformThumbnailCandidateSelector = LongformThumbnailCandidateSelector(),
         composer: LongformThumbnailComposer = LongformThumbnailComposer(),
-        exporter: LongformThumbnailExporter = LongformThumbnailExporter()
+        exporter: LongformThumbnailExporter = LongformThumbnailExporter(),
+        protagonistService: ProtagonistFaceService = ProtagonistFaceService()
     ) {
         self.candidateSelector = candidateSelector
         self.composer = composer
         self.exporter = exporter
+        self.protagonistService = protagonistService
     }
 
     func generateThumbnail(
@@ -595,11 +751,15 @@ final class LongformThumbnailGenerator: LongformThumbnailGeneratingProtocol, Sen
     ) async throws -> URL {
         let renderSize = CGSize(width: 1920, height: 1080)
 
+        // 0. Ленивый (кэшированный) принт лица главного героя; nil → поведение как раньше
+        let protagonistPrint = await protagonistService.protagonistFeaturePrint(for: sourceAsset.url)
+
         // 1. Умный поиск лучшего драматического кадра через Vision и скоринг
         let bestCandidate = try await candidateSelector.selectBestCandidate(
             sourceAsset: sourceAsset,
             segments: segments,
-            renderSize: renderSize
+            renderSize: renderSize,
+            protagonistPrint: protagonistPrint
         )
 
         // 2. Кинематографическая компоновка кадра, градиентов и монументальной типографики

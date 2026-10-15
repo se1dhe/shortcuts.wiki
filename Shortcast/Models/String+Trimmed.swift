@@ -72,4 +72,12 @@ extension String {
         // Fallback: hard cut with ellipsis
         return String(prefix.prefix(max(0, limit - 1))) + "…"
     }
+
+    /// Strips any HTML/XML-like tags (e.g. `<red>...</red>`, `<yellow>`, `<b>`, `<i>`, `<br/>`) while preserving newlines and text.
+    var strippingHTMLTags: String {
+        replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"[^\S\r\n]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
+

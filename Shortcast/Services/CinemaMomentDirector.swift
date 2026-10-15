@@ -60,7 +60,7 @@ struct CinemaStoryArc: Codable, Sendable, Identifiable, Equatable {
             start: firstStart,
             end: lastEnd,
             why: summary,
-            hook: hook,
+            hook: hook.strippingHTMLTags,
             overlay: "", // Disabled for cinema edits so we don't get the podcast grey box
             segments: segments,
             mood: moodProfile,
@@ -89,16 +89,10 @@ enum CinemaMomentDirector {
         """ : ""
         
         let langInstruction: String
-        if let lang = language?.lowercased(), !lang.isEmpty {
-            if lang.hasPrefix("ru") {
-                langInstruction = "Respond in Russian for character names, titles, hooks, and summaries."
-            } else if lang.hasPrefix("en") {
-                langInstruction = "Respond in English for character names, titles, hooks, and summaries."
-            } else {
-                langInstruction = "Respond in \(lang) for character names, titles, hooks, and summaries matching the transcript language."
-            }
+        if let lang = language?.lowercased(), !lang.isEmpty, !lang.hasPrefix("ru") {
+            langInstruction = "Respond in \(lang) for character names, titles, hooks, and summaries."
         } else {
-            langInstruction = "Respond in the primary language of the transcript for character names, titles, hooks, and summaries."
+            langInstruction = "Respond STRICTLY in RUSSIAN (на русском языке) for all fields: character names, titles, hooks, and summaries. All summaries must be written entirely in Russian."
         }
 
         if isComedy {

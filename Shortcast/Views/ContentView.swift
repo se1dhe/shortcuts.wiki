@@ -47,7 +47,13 @@ struct ContentView: View {
                 guard !workspace.isBusy,
                       let url = urls.first(where: { $0.isFileURL })
                 else { return false }
-            selectedTab = workspace.inputMode == .longform ? .longform : .create
+            // Уважаем активную вкладку: если пользователь на вкладке «Кино-эссе» —
+            // дроп идёт в лонгформ-пайплайн, иначе в шортсы.
+            if selectedTab == .longform {
+                workspace.inputMode = .longform
+            } else {
+                selectedTab = .create
+            }
             startProcessing(url)
             return true
         } isTargeted: { isDropTargeted = $0 }
@@ -67,8 +73,20 @@ struct ContentView: View {
             }
         }
         .onChange(of: workspace.phase) { _, newPhase in
-            if newPhase == .shortsResults || newPhase == .results {
+            switch newPhase {
+            case .shortsResults, .results:
+                // Шортсы всегда уходят на вкладку «Клипы»
                 selectedTab = .clips
+            case .longformResults,
+                 .selectingLongformConcept,
+                 .editingLongformSubtitles,
+                 .buildingLongform:
+                // Эссе-фазы всегда удерживают вкладку «Кино-эссе»
+                if selectedTab != .longform {
+                    selectedTab = .longform
+                }
+            default:
+                break
             }
         }
         .onChange(of: selectedTab) { _, newTab in
@@ -205,8 +223,10 @@ struct ContentView: View {
             busyProgressView
         } else {
             switch selectedTab {
-            case .create, .longform:
+            case .create:
                 createSectionContent
+            case .longform:
+                longformSectionContent
             case .clips:
                 clipsSectionContent
             case .music:
@@ -258,6 +278,32 @@ struct ContentView: View {
             ProcessingView()
         case .transcribing, .findingMoments:
             ShortsProgressView()
+        case .results:
+            ResultsView()
+        case .shortsResults:
+            ShortsResultsView()
+        default:
+            // Лонгформ-фазы не должны попасть сюда; показываем DropZone
+            DropZoneView(isDropTargeted: isDropTargeted) { url, metadata in
+                startProcessing(url, sourceMetadata: metadata)
+            }
+        }
+    }
+
+    // MARK: - Longform (Кино-эссе) — изолированный контент вкладки, никогда не рендерит ShortsResultsView
+
+    @ViewBuilder
+    private var longformSectionContent: some View {
+        switch workspace.phase {
+        case .empty:
+            DropZoneView(isDropTargeted: isDropTargeted) { url, metadata in
+                workspace.inputMode = .longform
+                startProcessing(url, sourceMetadata: metadata)
+            }
+        case .processing:
+            ProcessingView()
+        case .transcribing, .findingMoments:
+            ShortsProgressView()
         case .selectingLongformConcept:
             ThematicConceptSelectionSheet(
                 movieTitle: workspace.detectedMovie?.title ?? workspace.job?.effectiveTitle ?? "Фильм",
@@ -268,16 +314,15 @@ struct ContentView: View {
                         concept,
                         confirmedMovieTitle: confirmedTitle,
                         audioSettings: audioSettings,
-                        settings: settings
+                        settings: settings,
+                        modelManager: modelManager
                     )
                 },
                 onCancel: {
                     workspace.cancelLongformSelection()
                 },
                 onRegenerate: {
-                    Task {
-                        await workspace.regenerateThematicConcepts(modelManager: modelManager)
-                    }
+                    await workspace.regenerateThematicConcepts(modelManager: modelManager)
                 }
             )
         case .editingLongformSubtitles:
@@ -316,16 +361,11 @@ struct ContentView: View {
                 }
                 .progressViewStyle(.linear)
                 .frame(maxWidth: 480)
-
                 Text("Монтаж 4-актного кино-эссе (1920x1080 16:9 Shortcast Cinema)...")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             .padding(40)
-        case .results:
-            ResultsView()
-        case .shortsResults:
-            ShortsResultsView()
         case .longformResults:
             if let result = workspace.longformResult {
                 LongformResultsView(
@@ -339,8 +379,39 @@ struct ContentView: View {
                     }
                 )
             } else {
-                Text("Ролик не найден")
+                VStack(spacing: 16) {
+                    Image(systemName: "film.fill")
+                        .font(.system(size: 48))
+                        .foregroundStyle(.yellow)
+                    Text("Кино-эссе не найдено")
+                        .font(.headline)
+                    Text("Результат не сохранился. Выберите тему заново.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("Выбрать другую тему") {
+                        workspace.chooseAnotherConcept()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        case .shortsResults, .results:
+            // Шортсы готовы — направляем на вкладку «Клипы», не открываем ShortsResultsView здесь!
+            VStack(spacing: 16) {
+                Image(systemName: "arrow.right.circle.fill")
+                    .font(.system(size: 48))
+                    .foregroundStyle(.tint)
+                Text("Шортсы готовы")
+                    .font(.headline)
+                Text("Перейдите в раздел «Клипы», чтобы посмотреть и отредактировать шортсы.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Button("Открыть клипы") {
+                    selectedTab = .clips
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 

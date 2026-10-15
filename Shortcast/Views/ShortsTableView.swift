@@ -12,7 +12,11 @@ struct ShortsTableView: View {
     @Environment(AppSettings.self) private var settings
 
     var displayClips: [ShortClip] {
-        clips.isEmpty ? workspace.clips : clips
+        let source = clips.isEmpty ? workspace.clips : clips
+        return source.filter { clip in
+            if case .failed = clip.stage { return false }
+            return clip.clipJob != nil
+        }
     }
 
     var body: some View {
@@ -42,19 +46,19 @@ struct ShortsTableView: View {
     private var tableHeader: some View {
         HStack(spacing: 16) {
             Text("Превью")
-                .frame(width: 120, alignment: .leading)
+                .frame(width: 110, alignment: .leading)
             Text("Платформа")
-                .frame(width: 140, alignment: .leading)
+                .frame(width: 135, alignment: .leading)
             Text("Название (Хук)")
-                .frame(width: 260, alignment: .leading)
+                .frame(width: 240, alignment: .leading)
             Text("Описание (с тегами)")
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(minWidth: 300, maxWidth: .infinity, alignment: .leading)
             Text("Действия")
                 .frame(width: 140, alignment: .trailing)
         }
         .font(.caption.weight(.bold))
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 32)
+        .padding(.horizontal, 34)
         .padding(.vertical, 10)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
     }
@@ -84,6 +88,7 @@ struct ShortsTableRowView: View {
 
     @Bindable var clip: ShortClip
     @Environment(AppSettings.self) private var settings
+    @Environment(WorkspaceModel.self) private var workspace
 
     @State private var selectedPlatform: SocialPlatform = .tiktok
     @State private var showPlayer = false
@@ -106,6 +111,14 @@ struct ShortsTableRowView: View {
         .shadow(color: .black.opacity(0.03), radius: 4, x: 0, y: 1)
         .opacity(clip.isApproved ? 1.0 : 0.55)
         .onHover { isHovered = $0 }
+        .contextMenu {
+            Button {
+                Task { await workspace.regenerateCovers(for: clip, settings: settings) }
+            } label: {
+                Label("Перегенерировать обложку", systemImage: "photo.badge.arrow.clockwise")
+            }
+            .disabled(clip.clipJob == nil || workspace.regeneratingCoverClipIDs.contains(clip.id))
+        }
         .sheet(isPresented: $showEditor) { ClipEditorSheet(clip: clip) }
         .sheet(isPresented: $showPlayer) { ClipPlayerSheet(clip: clip) }
         .onAppear {
@@ -117,13 +130,14 @@ struct ShortsTableRowView: View {
 
     // MARK: - Columns
 
-    // 1. Column: Preview (120px)
+    // 1. Column: Preview (110px)
     private var previewColumn: some View {
         VStack(spacing: 8) {
             ZStack(alignment: .topTrailing) {
                 if let url = clip.clipJob?.url {
                     MiniPhone(url: url,
                               isPlaying: isHovered,
+                              coverURL: clip.cover9x16URL,
                               overlayHook: clip.overlayEnabled ? clip.overlayText : nil,
                               hookAppearance: clip.hookAppearance,
                               subtitleSegments: clip.subtitleSegments,
@@ -135,6 +149,8 @@ struct ShortsTableRowView: View {
                               showPromoOverlay: clip.promoOverlayEnabled,
                               promoCode: clip.promoCode)
                         .frame(width: 80, height: 142)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .clipped()
                         .contentShape(Rectangle())
                         .onTapGesture { showEditor = true }
                 } else {
@@ -153,6 +169,9 @@ struct ShortsTableRowView: View {
                     .foregroundStyle(.white)
                     .padding(4)
             }
+            .frame(width: 80, height: 142)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .clipped()
 
             Button {
                 showPlayer = true
@@ -163,10 +182,10 @@ struct ShortsTableRowView: View {
             .buttonStyle(.bordered)
             .controlSize(.mini)
         }
-        .frame(width: 120)
+        .frame(width: 110, alignment: .leading)
     }
 
-    // 2. Column: Platform (140px)
+    // 2. Column: Platform (135px)
     private var platformColumn: some View {
         VStack(alignment: .leading, spacing: 8) {
             Picker("Платформа", selection: $selectedPlatform) {
@@ -219,10 +238,10 @@ struct ShortsTableRowView: View {
                     .lineLimit(1)
             }
         }
-        .frame(width: 140, alignment: .leading)
+        .frame(width: 135, alignment: .leading)
     }
 
-    // 3. Column: Name / Hook (260px)
+    // 3. Column: Name / Hook (240px)
     private var titleColumn: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -231,7 +250,7 @@ struct ShortsTableRowView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    ClipExportHelper.copyToPasteboard(hookBinding.wrappedValue)
+                    ClipExportHelper.copyToPasteboard(hookBinding.wrappedValue.strippingHTMLTags)
                     copiedTitle = true
                     Task {
                         try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -263,10 +282,10 @@ struct ShortsTableRowView: View {
             }
             .toggleStyle(.checkbox)
         }
-        .frame(width: 260, alignment: .leading)
+        .frame(width: 240, alignment: .leading)
     }
 
-    // 4. Column: Description with tags (flexible)
+    // 4. Column: Description with tags (flexible, minWidth 300px)
     private var descriptionColumn: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -275,7 +294,7 @@ struct ShortsTableRowView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    let text = combinedDescriptionBinding.wrappedValue
+                    let text = combinedDescriptionBinding.wrappedValue.strippingHTMLTags
                     guard !text.isEmpty else { return }
                     ClipExportHelper.copyToPasteboard(text)
                     copiedDescription = true
@@ -306,10 +325,10 @@ struct ShortsTableRowView: View {
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.2)))
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 300, maxWidth: .infinity, alignment: .leading)
     }
 
-    // 5. Column: Actions (140px)
+    // 5. Column: Actions (140px, right-aligned)
     private var actionsColumn: some View {
         VStack(alignment: .trailing, spacing: 10) {
             Toggle(isOn: $clip.isApproved) {
@@ -337,7 +356,7 @@ struct ShortsTableRowView: View {
                 .frame(maxWidth: .infinity)
             } else {
                 Button {
-                    ClipExportHelper.downloadClip(clip, settings: settings)
+                    ClipExportHelper.downloadClip(clip, settings: settings, workspace: workspace)
                 } label: {
                     Label("Скачать MP4", systemImage: "arrow.down.circle")
                         .font(.caption.weight(.semibold))
@@ -356,17 +375,18 @@ struct ShortsTableRowView: View {
         Binding(
             get: {
                 if let variant = clip.variants.first(where: { $0.platform == selectedPlatform }) {
-                    return variant.hook
+                    return variant.hook.strippingHTMLTags
                 }
-                return clip.displayTitle
+                return clip.displayTitle.strippingHTMLTags
             },
             set: { newValue in
+                let cleaned = newValue.strippingHTMLTags
                 if let idx = clip.variants.firstIndex(where: { $0.platform == selectedPlatform }) {
-                    clip.variants[idx].hook = newValue
+                    clip.variants[idx].hook = cleaned
                 } else {
                     var newVariant = PostVariant(
                         platform: selectedPlatform,
-                        hook: newValue,
+                        hook: cleaned,
                         summary: "",
                         hashtags: [],
                         pinnedComment: ""
@@ -381,20 +401,21 @@ struct ShortsTableRowView: View {
         Binding(
             get: {
                 let target = clip.variants.first(where: { $0.platform == selectedPlatform }) ?? clip.variants.first
-                return target?.fullDescriptionWithTags ?? ""
+                return target?.fullDescriptionWithTags.strippingHTMLTags ?? ""
             },
             set: { newValue in
+                let cleaned = newValue.strippingHTMLTags
                 if let idx = clip.variants.firstIndex(where: { $0.platform == selectedPlatform }) {
-                    clip.variants[idx].updateFromCombinedDescription(newValue)
+                    clip.variants[idx].updateFromCombinedDescription(cleaned)
                 } else {
                     var newVariant = PostVariant(
                         platform: selectedPlatform,
-                        hook: clip.displayTitle,
+                        hook: clip.displayTitle.strippingHTMLTags,
                         summary: "",
                         hashtags: [],
                         pinnedComment: ""
                     )
-                    newVariant.updateFromCombinedDescription(newValue)
+                    newVariant.updateFromCombinedDescription(cleaned)
                     clip.variants.append(newVariant)
                 }
             }

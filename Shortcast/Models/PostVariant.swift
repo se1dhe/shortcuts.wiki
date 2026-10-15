@@ -47,7 +47,14 @@ enum SocialPlatform: String, CaseIterable, Codable, Identifiable, Sendable {
 struct PostVariant: Identifiable, Codable, Sendable, Equatable {
     var platform: SocialPlatform
     /// Short title / scroll-stopping hook.
-    var hook: String
+    var hook: String {
+        didSet {
+            let cleaned = hook.strippingHTMLTags
+            if cleaned != hook {
+                hook = cleaned
+            }
+        }
+    }
     /// Body copy / caption.
     var summary: String
     /// Hashtags WITHOUT the leading `#` (normalized on parse).
@@ -59,6 +66,43 @@ struct PostVariant: Identifiable, Codable, Sendable, Equatable {
 
     var id: SocialPlatform { platform }
 
+    init(
+        platform: SocialPlatform,
+        hook: String,
+        summary: String,
+        hashtags: [String],
+        pinnedComment: String = ""
+    ) {
+        self.platform = platform
+        self.hook = hook.strippingHTMLTags
+        self.summary = summary
+        self.hashtags = hashtags
+        self.pinnedComment = pinnedComment
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case platform, hook, summary, hashtags, pinnedComment
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        platform = try container.decode(SocialPlatform.self, forKey: .platform)
+        let rawHook = try container.decode(String.self, forKey: .hook)
+        hook = rawHook.strippingHTMLTags
+        summary = try container.decode(String.self, forKey: .summary)
+        hashtags = try container.decode([String].self, forKey: .hashtags)
+        pinnedComment = try container.decodeIfPresent(String.self, forKey: .pinnedComment) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(platform, forKey: .platform)
+        try container.encode(hook, forKey: .hook)
+        try container.encode(summary, forKey: .summary)
+        try container.encode(hashtags, forKey: .hashtags)
+        try container.encode(pinnedComment, forKey: .pinnedComment)
+    }
+
     /// Hashtags rendered as a single `#a #b #c` line.
     var hashtagLine: String {
         hashtags
@@ -68,7 +112,7 @@ struct PostVariant: Identifiable, Codable, Sendable, Equatable {
 
     /// Combined description and hashtags: `summary` + `\n\n` + `hashtagLine` (if tags are present).
     var fullDescriptionWithTags: String {
-        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSummary = summary.strippingHTMLTags
         let trimmedTags = hashtagLine.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedSummary.isEmpty {
             return trimmedTags
@@ -82,7 +126,8 @@ struct PostVariant: Identifiable, Codable, Sendable, Equatable {
     /// Updates `summary` and `hashtags` from a single combined text block.
     /// The trailing run of `#`-prefixed tags is parsed into `hashtags`, while the preceding text becomes `summary`.
     mutating func updateFromCombinedDescription(_ text: String) {
-        let (parsedSummary, parsedTags) = Self.parseCombinedDescription(text)
+        let cleaned = text.strippingHTMLTags
+        let (parsedSummary, parsedTags) = Self.parseCombinedDescription(cleaned)
         self.summary = parsedSummary
         self.hashtags = parsedTags
     }

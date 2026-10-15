@@ -1,7 +1,7 @@
 import Foundation
 
 /// Результат успешной сборки длинного ролика
-struct LongformBuildResult: Sendable {
+struct LongformBuildResult: Sendable, Codable {
     let outputURL: URL
     let arc: LongformNarrativeArc
     let metadata: LongformYouTubeMetadata
@@ -64,6 +64,7 @@ protocol LongformPipelineCoordinating: Sendable {
         concept: ThematicConcept,
         audioSettings: LongformAudioSettings,
         existingArc: LongformNarrativeArc?,
+        llmActs: [LongformActDescriptor]?,
         workingDirectory: URL?,
         progressHandler: (@Sendable (Double, String) -> Void)?
     ) async throws -> LongformBuildResult
@@ -135,6 +136,7 @@ extension LongformPipelineCoordinating {
             concept: concept,
             audioSettings: audioSettings,
             existingArc: nil,
+            llmActs: nil,
             workingDirectory: workingDirectory,
             progressHandler: progressHandler
         )

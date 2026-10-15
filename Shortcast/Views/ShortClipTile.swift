@@ -9,6 +9,7 @@ struct ShortClipTile: View {
 
     @Bindable var clip: ShortClip
     @Environment(AppSettings.self) private var settings
+    @Environment(WorkspaceModel.self) private var workspace
 
     @State private var showEditor = false
     @State private var showPlayer = false
@@ -28,6 +29,14 @@ struct ShortClipTile: View {
         .shadow(color: .black.opacity(0.04), radius: 6, x: 0, y: 2)
         .opacity(clip.isApproved ? 1.0 : 0.55)
         .onHover { isHovered = $0 }
+        .contextMenu {
+            Button {
+                Task { await workspace.regenerateCovers(for: clip, settings: settings) }
+            } label: {
+                Label("Перегенерировать обложку", systemImage: "photo.badge.arrow.clockwise")
+            }
+            .disabled(clip.clipJob == nil || workspace.regeneratingCoverClipIDs.contains(clip.id))
+        }
         .sheet(isPresented: $showEditor) { ClipEditorSheet(clip: clip) }
         .sheet(isPresented: $showPlayer) {
             ClipPlayerSheet(clip: clip)
@@ -49,6 +58,7 @@ struct ShortClipTile: View {
                 if let url = clip.clipJob?.url {
                     MiniPhone(url: url,
                               isPlaying: isHovered,
+                              coverURL: clip.cover9x16URL,
                               overlayHook: clip.overlayEnabled ? clip.overlayText : nil,
                               hookAppearance: clip.hookAppearance,
                               subtitleSegments: clip.subtitleSegments,
@@ -199,7 +209,7 @@ struct ShortClipTile: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    ClipExportHelper.copyToPasteboard(currentHook)
+                    ClipExportHelper.copyToPasteboard(currentHook.strippingHTMLTags)
                     copiedTitle = true
                     Task {
                         try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -235,7 +245,7 @@ struct ShortClipTile: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    let desc = currentFullDescription
+                    let desc = currentFullDescription.strippingHTMLTags
                     guard !desc.isEmpty else { return }
                     ClipExportHelper.copyToPasteboard(desc)
                     copiedDescription = true
@@ -273,13 +283,13 @@ struct ShortClipTile: View {
 
     private var currentHook: String {
         if let hook = currentVariant?.hook.trimmingCharacters(in: .whitespacesAndNewlines), !hook.isEmpty {
-            return hook
+            return hook.strippingHTMLTags
         }
-        return clip.displayTitle
+        return clip.displayTitle.strippingHTMLTags
     }
 
     private var currentFullDescription: String {
-        currentVariant?.fullDescriptionWithTags.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        currentVariant?.fullDescriptionWithTags.strippingHTMLTags ?? ""
     }
 
     private var statusBadges: some View {
@@ -341,7 +351,7 @@ struct ShortClipTile: View {
     }
 
     private func downloadClip() {
-        ClipExportHelper.downloadClip(clip, settings: settings)
+        ClipExportHelper.downloadClip(clip, settings: settings, workspace: workspace)
     }
 
     private static func shortDate(_ date: Date) -> String {
@@ -358,6 +368,8 @@ struct ShortClipTile: View {
 struct MiniPhone: View {
     let url: URL
     var isPlaying: Bool = false
+    /// Сгенерированная обложка 9:16; заменяет видео-превью в паузе, когда файл существует.
+    var coverURL: URL? = nil
     var overlayHook: String?
     var hookAppearance: HookAppearance = .default
     var subtitleSegments: [SubtitleSegment] = []
@@ -377,60 +389,70 @@ struct MiniPhone: View {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .fill(LinearGradient(colors: [Color(white: 0.16), Color(white: 0.03)],
                                          startPoint: .top, endPoint: .bottom))
-                Color.black
-                    .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
-                    .padding(3)
-
-                if isPlaying {
-                    PhoneVideoPlayer(url: url)
+                Group {
+                    Color.black
                         .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
                         .padding(3)
-                } else {
-                    VideoThumbnailView(url: url)
-                        .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
-                        .padding(3)
-                }
 
-                if showPromoOverlay {
-                    PromoOverlayPreview(promoCode: promoCode, w: w)
-                        .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
-                        .padding(3)
-                }
-
-                if showSubtitles, !subtitleSegments.isEmpty {
-                    SubtitlePreviewOverlay(
-                        segments: subtitleSegments,
-                        appearance: subtitleAppearance,
-                        w: w)
-                        .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
-                        .padding(3)
-                }
-
-                if showWatermark, !watermarkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    WatermarkPreviewOverlay(
-                        text: watermarkText,
-                        appearance: watermarkAppearance,
-                        w: w)
-                        .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
-                        .padding(3)
-                }
-
-                if let overlayHook, !overlayHook.trimmingCharacters(in: .whitespaces).isEmpty {
-                    VStack(spacing: 0) {
-                        Spacer().frame(height: w * 0.30)
-                        Text(overlayHook)
-                            .font(.system(size: w * 0.042, weight: .heavy))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, w * 0.05).padding(.vertical, w * 0.03)
-                            .background(.black.opacity(0.55),
-                                        in: RoundedRectangle(cornerRadius: w * 0.04))
-                            .padding(.horizontal, w * 0.07)
-                        Spacer()
+                    if isPlaying {
+                        PhoneVideoPlayer(url: url)
+                            .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
+                            .padding(3)
+                    } else if let coverURL {
+                        ClipCoverImage(coverURL: coverURL)
+                            .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
+                            .padding(3)
+                    } else {
+                        VideoThumbnailView(url: url)
+                            .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
+                            .padding(3)
                     }
-                    .allowsHitTesting(false)
+
+                    if showPromoOverlay {
+                        PromoOverlayPreview(promoCode: promoCode, w: w)
+                            .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
+                            .padding(3)
+                    }
+
+                    if showSubtitles, !subtitleSegments.isEmpty {
+                        SubtitlePreviewOverlay(
+                            segments: subtitleSegments,
+                            appearance: subtitleAppearance,
+                            w: w)
+                            .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
+                            .padding(3)
+                    }
+
+                    if showWatermark, !watermarkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        WatermarkPreviewOverlay(
+                            text: watermarkText,
+                            appearance: watermarkAppearance,
+                            w: w)
+                            .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
+                            .padding(3)
+                    }
+
+                    if let overlayHook, !overlayHook.trimmingCharacters(in: .whitespaces).isEmpty {
+                        VStack(spacing: 0) {
+                            Spacer().frame(height: w * 0.30)
+                            Text(overlayHook)
+                                .font(.system(size: w * 0.042, weight: .heavy))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, w * 0.05).padding(.vertical, w * 0.03)
+                                .background(.black.opacity(0.55),
+                                            in: RoundedRectangle(cornerRadius: w * 0.04))
+                                .padding(.horizontal, w * 0.07)
+                            Spacer()
+                        }
+                        .allowsHitTesting(false)
+                    }
                 }
+                .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
+                .clipped()
             }
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .clipped()
         }
     }
 }
@@ -543,6 +565,53 @@ struct ClipEditorSheet: View {
     }
 }
 
+// MARK: - Clip Cover Image
+
+/// Дисковый кэш обложек шортсов: NSImage грузится один раз на (URL + дата модификации),
+/// поэтому перегенерация по тому же пути подхватывается автоматически.
+@MainActor
+enum ClipCoverImageCache {
+    private static var images: [String: NSImage] = [:]
+
+    static func cacheKey(for url: URL) -> String {
+        let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate?.timeIntervalSince1970 ?? 0
+        return "\(url.path)|\(mtime)"
+    }
+
+    static func image(for url: URL) -> NSImage? {
+        let key = cacheKey(for: url)
+        if let cached = images[key] { return cached }
+        guard FileManager.default.fileExists(atPath: url.path),
+              let image = NSImage(contentsOf: url) else { return nil }
+        images[key] = image
+        return image
+    }
+}
+
+/// Превью обложки шортса: читает JPEG с диска через разделяемый кэш,
+/// а не на каждый рендер карточки.
+struct ClipCoverImage: View {
+    let coverURL: URL
+    @State private var image: NSImage?
+
+    var body: some View {
+        ZStack {
+            Color.black
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .clipped()
+            }
+        }
+        .clipped()
+        .task(id: ClipCoverImageCache.cacheKey(for: coverURL)) {
+            image = ClipCoverImageCache.image(for: coverURL)
+        }
+    }
+}
+
 // MARK: - Video Thumbnail View
 
 struct VideoThumbnailView: View {
@@ -556,10 +625,12 @@ struct VideoThumbnailView: View {
                 Image(nsImage: thumbnail)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
+                    .clipped()
             } else {
                 Color.black
             }
         }
+        .clipped()
         .task(id: url) {
             thumbnail = await Self.makeThumbnail(for: url)
         }

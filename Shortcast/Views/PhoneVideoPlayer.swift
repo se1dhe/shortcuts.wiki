@@ -16,6 +16,9 @@ struct PhoneVideoPlayer: NSViewRepresentable {
     var trimStart: Double = 0
     var trimEnd: Double = 0
     var seekTime: Double? = nil
+    var isMuted: Bool = true
+    var snippetRange: ClosedRange<Double>? = nil
+    var onSnippetCompleted: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
@@ -23,22 +26,31 @@ struct PhoneVideoPlayer: NSViewRepresentable {
         view.videoGravity = gravity
 
         let queue = AVQueuePlayer()
-        queue.isMuted = true
+        queue.isMuted = isMuted
         queue.actionAtItemEnd = .advance
         context.coordinator.player = queue
-        context.coordinator.rebuildLooper(url: url, trimStart: trimStart, trimEnd: trimEnd)
+        context.coordinator.onSnippetCompleted = onSnippetCompleted
+        if let snippetRange {
+            context.coordinator.playSnippet(url: url, range: snippetRange, isMuted: isMuted)
+        } else {
+            context.coordinator.rebuildLooper(url: url, trimStart: trimStart, trimEnd: trimEnd)
+        }
         view.player = queue
         queue.play()
         return view
     }
 
     func updateNSView(_ nsView: AVPlayerView, context: Context) {
-        // Rebuild the loop if the trim window changed.
-        context.coordinator.rebuildLooperIfNeeded(url: url, trimStart: trimStart, trimEnd: trimEnd)
-        if let seekTime, context.coordinator.lastSeekTime != seekTime {
-            context.coordinator.lastSeekTime = seekTime
-            let target = CMTime(seconds: seekTime, preferredTimescale: 600)
-            context.coordinator.player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        context.coordinator.onSnippetCompleted = onSnippetCompleted
+        if let snippetRange {
+            context.coordinator.playSnippetIfNeeded(url: url, range: snippetRange, isMuted: isMuted)
+        } else {
+            context.coordinator.restoreLooperIfNeeded(url: url, trimStart: trimStart, trimEnd: trimEnd, isMuted: isMuted)
+            if let seekTime, context.coordinator.lastSeekTime != seekTime {
+                context.coordinator.lastSeekTime = seekTime
+                let target = CMTime(seconds: seekTime, preferredTimescale: 600)
+                context.coordinator.player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            }
         }
     }
 
@@ -57,7 +69,71 @@ struct PhoneVideoPlayer: NSViewRepresentable {
         var player: AVQueuePlayer?
         var looper: AVPlayerLooper?
         var lastSeekTime: Double?
+        var onSnippetCompleted: (() -> Void)?
         private var currentTrim: (Double, Double)?
+        private var activeSnippet: ClosedRange<Double>?
+        private var timeObserverToken: Any?
+
+        deinit {
+            if let token = timeObserverToken, let player {
+                player.removeTimeObserver(token)
+            }
+        }
+
+        func playSnippetIfNeeded(url: URL, range: ClosedRange<Double>, isMuted: Bool) {
+            if let active = activeSnippet, active == range { return }
+            playSnippet(url: url, range: range, isMuted: isMuted)
+        }
+
+        func playSnippet(url: URL, range: ClosedRange<Double>, isMuted: Bool) {
+            guard let player else { return }
+            activeSnippet = range
+            currentTrim = nil
+            looper?.disableLooping()
+            looper = nil
+
+            if let token = timeObserverToken {
+                player.removeTimeObserver(token)
+                timeObserverToken = nil
+            }
+
+            let item = AVPlayerItem(url: url)
+            player.removeAllItems()
+            player.replaceCurrentItem(with: item)
+            player.isMuted = isMuted
+
+            let startCM = CMTime(seconds: max(0, range.lowerBound), preferredTimescale: 600)
+            player.seek(to: startCM, toleranceBefore: .zero, toleranceAfter: .zero)
+
+            let interval = CMTime(seconds: 0.05, preferredTimescale: 600)
+            timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak player] time in
+                guard let self, let player, let range = self.activeSnippet else { return }
+                if CMTimeGetSeconds(time) >= range.upperBound {
+                    player.pause()
+                    self.activeSnippet = nil
+                    if let token = self.timeObserverToken {
+                        player.removeTimeObserver(token)
+                        self.timeObserverToken = nil
+                    }
+                    self.onSnippetCompleted?()
+                }
+            }
+            player.play()
+        }
+
+        func restoreLooperIfNeeded(url: URL, trimStart: Double, trimEnd: Double, isMuted: Bool) {
+            if activeSnippet != nil {
+                activeSnippet = nil
+                if let token = timeObserverToken, let player {
+                    player.removeTimeObserver(token)
+                    timeObserverToken = nil
+                }
+                rebuildLooper(url: url, trimStart: trimStart, trimEnd: trimEnd)
+            } else {
+                rebuildLooperIfNeeded(url: url, trimStart: trimStart, trimEnd: trimEnd)
+            }
+            player?.isMuted = isMuted
+        }
 
         func rebuildLooperIfNeeded(url: URL, trimStart: Double, trimEnd: Double) {
             if let current = currentTrim, current == (trimStart, trimEnd) { return }

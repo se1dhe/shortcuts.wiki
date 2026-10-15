@@ -5,13 +5,34 @@ import MLXLMCommon
 final class LongformThematicService: ThematicConceptDiscovering, Sendable {
 
     /// Подсказка для LLM в роли сценариста-философа и вирусного YouTube-режиссера
-    static func thematicSystemPrompt(movieTitle: String) -> String {
-        """
-        Ты — элитный кинорежиссер, драматург и автор глубоких философских видео-эссе на YouTube для Shortcast Cinema.
-        Твоя задача — проанализировать полный хронологический срез сценария фильма «\(movieTitle)», глубоко понять скрытый психологический и экзистенциальный конфликт героев и САМОСТОЯТЕЛЬНО ВЫБРАТЬ И ПРЕДЛОЖИТЬ ОДНУ ГЛАВНУЮ ТЕМУ ЭССЕ (например, «Эго» для фильма «Револьвер», «Бунт» для «Бойцовского клуба», «Власть» для «Крёстного отца» или то фундаментальное ядро, которое ты извлек из диалогов).
+    static func thematicSystemPrompt(movieTitle: String, genres: [String] = []) -> String {
+        let genreContext: String
+        if !genres.isEmpty {
+            let genreList = genres.joined(separator: ", ")
+            genreContext = """
 
+            КРИТИЧЕСКИ ВАЖНО — ЖАНРОВЫЙ КОНТЕКСТ:
+            Жанры фильма: \(genreList).
+            Темы эссе ОБЯЗАНЫ строго отражать жанр и эмоциональную тональность фильма «\(movieTitle)».
+            - Для романтических картин и мелодрам ЗАПРЕЩЕНЫ слоганы о криминальной силе, власти, преступности, подавлении. Исследуй: время, разлуку, судьбу, память, близость, ожидание, веру, прощение.
+            - Для комедий и мюзиклов ЗАПРЕЩЕНЫ мрачные криминальные формулы. Исследуй: абсурд, искренность, мечту, хаос, дружбу, маску, свободу.
+            - Для ужасов исследуй: страх, изоляцию, грех, одержимость, жертвоприношение.
+            - Для боевиков исследуй: мужество, долг, братство, месть, цену победы.
+            - Для научной фантастики исследуй: реальность, человечность, границу, память, свободу.
+            - Для криминальных фильмов допустимы темы власти, лояльности, обмана, расплаты.
+            - Для драм исследуй: выбор, жертву, правду, семью, достоинство.
+            Темы ДОЛЖНЫ быть уникальными и адаптивными под КОНКРЕТНЫЙ фильм и его сюжет.
+            """
+        } else {
+            genreContext = ""
+        }
+
+        return """
+        Ты — элитный кинорежиссер, драматург и автор глубоких философских видео-эссе на YouTube для Shortcast Cinema.
+        Твоя задача — проанализировать полный хронологический срез сценария фильма «\(movieTitle)», глубоко понять скрытый психологический и экзистенциальный конфликт героев и САМОСТОЯТЕЛЬНО ВЫБРАТЬ И ПРЕДЛОЖИТЬ ОДНУ ГЛАВНУЮ ТЕМУ ЭССЕ — фундаментальное ядро, которое ты извлёк из диалогов и жанровой тональности.
+        \(genreContext)
         Требования к анализу:
-        1. Выяви ОДНО мощное якорное слово темы (word) с большой буквы (например: «ЭГО», «ОБМАН», «СТРАХ», «ТЕРПЕНИЕ», «ГЕНИАЛЬНОСТЬ», «ВЛАСТЬ»).
+        1. Выяви ОДНО мощное якорное слово темы (word) с большой буквы — оно ДОЛЖНО отражать жанр и эмоциональное ядро фильма.
         2. Сформулируй глубокий драматургический разбор сценария (aiReasoning): объясни автору эссе, почему именно эта тема является скрытым двигателем сюжета, как она раскрывается в поступках героев и почему зритель будет поражен этим смыслом.
         3. Предложи хлесткий слоган (tagline, 1 предложение), философский тезис о цене выбора/успеха (philosophicalPremise) и вирусный YouTube-заголовок от 2-го лица (suggestedTitle).
         4. Предложи от 3 до 5 альтернативных граней фильма (alternativeConcepts), если автор захочет смонтировать ролик с другим смысловым акцентом.
@@ -20,27 +41,20 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
         Ответь СТРОГО валидным JSON-объектом без лишних предисловий и комментариев:
         {
           "primaryConcept": {
-            "word": "Эго",
-            "tagline": "Твой главный враг прячется там, где ты меньше всего будешь его искать — в твоей собственной голове.",
-            "philosophicalPremise": "Единственный способ освободиться — признать, что твой враг — это не другие люди, а ты сам.",
-            "suggestedTitle": "Этот фильм уничтожит твою гордость. Философия Револьвера",
+            "word": "Время",
+            "tagline": "Любовь, которой не страшно расстояние, но страшно опоздать на одну секунду.",
+            "philosophicalPremise": "Время — единственный враг, которого невозможно победить, но можно обмануть, если успеешь сказать главное.",
+            "suggestedTitle": "Эта история докажет тебе, что опоздать на минуту — значит потерять целую жизнь.",
             "accentColorHex": "#F5D020"
           },
-          "aiReasoning": "В диалогах ключевой конфликт строится вокруг иллюзии контроля и внутреннего голоса в голове («твой лучший разводчик — это твой голос в голове»). Вся драма раскрывает победу над собственным Эго.",
+          "aiReasoning": "Глубокий разбор диалогов выявил центральный конфликт фильма...",
           "alternativeConcepts": [
             {
-              "word": "Обман",
-              "tagline": "Единственный способ стать умнее — играть с более умным противником.",
-              "philosophicalPremise": "Первое правило шахмат: защищай свои интересы, понимая истинную игру манипулятора.",
-              "suggestedTitle": "Ты проиграешь, если не поймешь эту разводку.",
-              "accentColorHex": "#F5D020"
-            },
-            {
-              "word": "Страх",
-              "tagline": "Страх потери контроля разрушает человека быстрее любой пули.",
-              "philosophicalPremise": "Пока ты боишься потерять то, чем дорожишь — тобой управляет кто-то другой.",
-              "suggestedTitle": "Твой главный страх управляет каждым твоим решением.",
-              "accentColorHex": "#E50914"
+              "word": "Судьба",
+              "tagline": "Случайных писем не бывает.",
+              "philosophicalPremise": "Каждый выбор, который мы считаем случайным, — ответ на вопрос, который ещё не задан.",
+              "suggestedTitle": "Ты когда-нибудь задумывался, что твоя жизнь — это чей-то ответ на молитву?",
+              "accentColorHex": "#E8A0BF"
             }
           ]
         }
@@ -96,6 +110,7 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
         from transcript: Transcript,
         movieTitle: String,
         movieOverview: String? = nil,
+        genres: [String] = [],
         modelManager: ModelManager? = nil
     ) async throws -> ThematicAnalysisResult {
         let sampleText = Self.stratifiedThematicSample(from: transcript)
@@ -106,27 +121,30 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
             if let aiResult = await mm.momentFinder.analyzeThematicCore(
                 transcriptSample: sampleText,
                 movieTitle: movieTitle,
-                movieOverview: movieOverview
+                movieOverview: movieOverview,
+                genres: genres
             ) {
                 return aiResult
             }
         }
 
         // 2. Если модель недоступна или запрос не вернул структуру — формируем эталон с обоснованием
-        let fallbacks = fallbackConcepts(for: movieTitle)
+        let fallbacks = fallbackConcepts(for: movieTitle, genres: genres)
         guard let first = fallbacks.first else {
-            let defaultConcept = ThematicConcept(
-                word: "Характер",
-                tagline: "Способность стоять до конца, когда весь мир против тебя.",
-                philosophicalPremise: "Истинная сила проявляется в моменты, когда от тебя ничего не ждут.",
-                suggestedTitle: "В этом мире нельзя быть слабым.",
-                accentColorHex: "#F5D020",
-                isPrimaryChoice: true
+            // Даже если bespoke и жанровые темы пустые — используем универсальный фолбэк из матрицы
+            let universalThemes = GenreThematicTaxonomy.concepts(for: .universal)
+            var defaultConcept = universalThemes.first ?? ThematicConcept(
+                word: "Выбор",
+                tagline: "Каждое решение — это развилка, которая определяет, кем ты станешь.",
+                philosophicalPremise: "Мы — сумма наших выборов.",
+                suggestedTitle: "Один выбор, который определил всё.",
+                accentColorHex: "#F5D020"
             )
+            defaultConcept.isPrimaryChoice = true
             return ThematicAnalysisResult(
                 primaryConcept: defaultConcept,
-                aiReasoning: "Центральная тема преодоления и несгибаемой воли главного героя.",
-                alternativeConcepts: []
+                aiReasoning: "Центральная тема выбора и его последствий в фильме «\(movieTitle)».",
+                alternativeConcepts: Array(universalThemes.dropFirst())
             )
         }
 
@@ -141,7 +159,18 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
             } else if titleLower.contains("рыцарь") || titleLower.contains("dark knight") {
                 return "Противостояние Бэтмена и Джокера строится вокруг хрупкости порядка и выбора сохранить моральный компас перед лицом абсолютного хаоса."
             }
-            return "Анализ ключевых диалогов выявил фундаментальный конфликт вокруг концепта «\(first.word)» как смыслового стержня фильма."
+            // Адаптивный reasoning на основе жанрового кластера
+            let cluster = GenreThematicTaxonomy.detectCluster(from: genres)
+            switch cluster {
+            case .romance:
+                return "Анализ диалогов фильма «\(movieTitle)» выявил центральный конфликт вокруг концепта «\(first.word)» — глубокое исследование любви, времени и человеческой близости как смыслового стержня."
+            case .drama:
+                return "Драматургия «\(movieTitle)» строится вокруг концепта «\(first.word)» — фундаментальных человеческих выборов и их необратимых последствий."
+            case .sciFi:
+                return "Научно-фантастический мир «\(movieTitle)» исследует концепт «\(first.word)» — границы реальности, технологий и человечности."
+            default:
+                return "Анализ ключевых диалогов выявил фундаментальный конфликт вокруг концепта «\(first.word)» как смыслового стержня фильма «\(movieTitle)»."
+            }
         }()
 
         var primary = first
@@ -160,6 +189,7 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
         from transcript: Transcript,
         movieTitle: String,
         movieOverview: String? = nil,
+        genres: [String] = [],
         forceAI: Bool = false,
         modelManager: ModelManager? = nil
     ) async throws -> [ThematicConcept] {
@@ -167,6 +197,7 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
             from: transcript,
             movieTitle: movieTitle,
             movieOverview: movieOverview,
+            genres: genres,
             modelManager: modelManager
         )
         return result.allConcepts
@@ -563,56 +594,61 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
             ]
         }
 
+        if titleLower.contains("дом у озера") || titleLower.contains("lake house") {
+            return [
+                ThematicConcept(
+                    word: "Время",
+                    tagline: "Любовь, которой не страшно расстояние, но страшно опоздать на одну секунду.",
+                    philosophicalPremise: "Время — единственный враг, которого невозможно победить, но можно обмануть, если успеешь сказать главное.",
+                    suggestedTitle: "Эта история докажет тебе, что опоздать на минуту — значит потерять целую жизнь.",
+                    accentColorHex: "#E8A0BF"
+                ),
+                ThematicConcept(
+                    word: "Разлука",
+                    tagline: "Одиночество двоих, разделённых не километрами, а двумя годами ожидания.",
+                    philosophicalPremise: "Настоящая близость не требует физического присутствия — она требует веры в то, что встреча возможна.",
+                    suggestedTitle: "Почему расстояние между людьми измеряется не в метрах, а в невысказанных словах.",
+                    accentColorHex: "#C8A2C8"
+                ),
+                ThematicConcept(
+                    word: "Судьба",
+                    tagline: "Случайных писем не бывает: как наши решения отзываются в жизнях тех, кого мы любим.",
+                    philosophicalPremise: "Каждый выбор, который кажется случайным, на самом деле предопределён глубинной связью душ.",
+                    suggestedTitle: "Ты когда-нибудь задумывался, что твоя жизнь — это чей-то ответ на молитву?",
+                    accentColorHex: "#F5D020"
+                ),
+                ThematicConcept(
+                    word: "Ожидание",
+                    tagline: "Самое сложное испытание — не прийти сегодня, чтобы сохранить жизнь любимого завтра.",
+                    philosophicalPremise: "Терпение в любви — это не пассивность, а высшая форма верности и самопожертвования.",
+                    suggestedTitle: "Ты способен ждать того, кого ещё не встретил?",
+                    accentColorHex: "#87CEEB"
+                ),
+                ThematicConcept(
+                    word: "Прощение",
+                    tagline: "Отпустить прошлое — единственный способ впустить в жизнь будущее.",
+                    philosophicalPremise: "Обида на родителей и прошлые ошибки отравляет настоящее, пока ты не решишься сделать шаг навстречу.",
+                    suggestedTitle: "Почему отпустить — это не сдаться, а наконец начать жить.",
+                    accentColorHex: "#98D8C8"
+                )
+            ]
+        }
+
         return []
     }
 
-    /// Фолбэк на кинематографические эталоны фильма
-    func fallbackConcepts(for movieTitle: String) -> [ThematicConcept] {
+    /// Адаптивный фолбэк на основе жанровой семантической матрицы (SOLID: OCP)
+    func fallbackConcepts(for movieTitle: String, genres: [String] = []) -> [ThematicConcept] {
         let bespoke = bespokeConcepts(for: movieTitle)
         if !bespoke.isEmpty {
             return bespoke
         }
-        return universalFallbackConcepts()
-    }
-
-    /// Универсальный кинематографический эталон
-    func universalFallbackConcepts() -> [ThematicConcept] {
-        return [
-            ThematicConcept(
-                word: "Характер",
-                tagline: "Способность стоять до конца, когда весь мир против тебя.",
-                philosophicalPremise: "Истинная сила проявляется в моменты, когда от тебя ничего не ждут.",
-                suggestedTitle: "В этом мире нельзя быть слабым.",
-                accentColorHex: "#F5D020"
-            ),
-            ThematicConcept(
-                word: "Терпение",
-                tagline: "Выдержка в самый темный час определяет победителя.",
-                philosophicalPremise: "Большинство сдается за шаг до того, как всё изменится.",
-                suggestedTitle: "Ты никогда не узнаешь, насколько был близок!",
-                accentColorHex: "#F5D020"
-            ),
-            ThematicConcept(
-                word: "Гениальность",
-                tagline: "Одиночество того, кто видит дальше других.",
-                philosophicalPremise: "Чтобы победить систему, нужно перестать играть по ее правилам.",
-                suggestedTitle: "Иногда, чтобы победить, нужно перестать быть удобным.",
-                accentColorHex: "#F5D020"
-            ),
-            ThematicConcept(
-                word: "Власть",
-                tagline: "Цена контроля над собственной судьбой и чужими жизнями.",
-                philosophicalPremise: "Каждое завоеванное преимущество увеличивает тяжесть расплаты.",
-                suggestedTitle: "Цена того, чтобы быть во главе.",
-                accentColorHex: "#E50914"
-            ),
-            ThematicConcept(
-                word: "Одиночество",
-                tagline: "Когда ты на вершине, разделить победу часто оказывается не с кем.",
-                philosophicalPremise: "Истинный путь лидера полон изоляции и трудного выбора.",
-                suggestedTitle: "Правда о вершине, о которой молчат.",
-                accentColorHex: "#F5D020"
+        // Используем адаптивную жанровую матрицу вместо захардкоженного фолбэка
+        if !genres.isEmpty {
+            return GenreThematicTaxonomy.synthesizeAdaptiveConcepts(
+                movieTitle: movieTitle, genres: genres, overview: nil
             )
-        ]
+        }
+        return GenreThematicTaxonomy.concepts(for: .universal)
     }
 }

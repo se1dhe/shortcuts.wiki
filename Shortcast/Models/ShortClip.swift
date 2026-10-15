@@ -11,7 +11,7 @@ final class ShortClip: Identifiable {
     let id = UUID()
     var candidate: ClipCandidate
     /// What's actually said in this clip's range — grounds the captioning.
-    let transcriptSlice: String
+    var transcriptSlice: String
     /// Transcript segments with timestamps for this clip's time range, used
     /// for burning subtitle overlays.
     var subtitleSegments: [SubtitleSegment]
@@ -64,6 +64,18 @@ final class ShortClip: Identifiable {
     /// are not allowed to override the model's choices.
     var isCinemaMode: Bool {
         !detectedMovieTitle.isEmpty || candidate.mood != nil
+    }
+
+    /// Сгенерированная вертикальная обложка 9:16. Пробрасывается в кандидата,
+    /// поэтому URL переживает сохранение проекта вместе с `FilmProject.candidates`.
+    var cover9x16URL: URL? {
+        get { candidate.cover9x16URL }
+        set { candidate.cover9x16URL = newValue }
+    }
+    /// Сгенерированная квадратная обложка 1:1 для Telegram-постов.
+    var cover1x1URL: URL? {
+        get { candidate.cover1x1URL }
+        set { candidate.cover1x1URL = newValue }
     }
 
     /// Editable on-screen hook text, burned into the first seconds of the clip
@@ -121,8 +133,8 @@ final class ShortClip: Identifiable {
     var originalAudioVolume: Double = 1.0
     /// Whether the original video audio track is muted completely.
     var isOriginalAudioMuted: Bool = false
-    /// Whether background music is mixed into the short. Default true for cinema mode.
-    var backgroundMusicEnabled: Bool = true
+    /// Whether background music is mixed into the short. Default false.
+    var backgroundMusicEnabled: Bool = false
     /// User selected music track URL (if manually picked or imported).
     var selectedMusicURL: URL? = nil
     /// Master volume of overlaid background music across the entire short (0.0 to 1.5, default 0.70 = 70%).
@@ -207,13 +219,13 @@ final class ShortClip: Identifiable {
             let yearPart = detectedMovieYear.trimmed.isEmpty ? "" : " (\(detectedMovieYear.trimmed))"
             return "🎬 \(detectedMovieTitle.trimmed)\(yearPart)"
         }
-        let candidateHook = candidate.hook.trimmed
+        let candidateHook = candidate.hook.strippingHTMLTags
         if !candidateHook.isEmpty { return candidateHook }
-        if let tikTokHook = variants.first(where: { $0.platform == .tiktok })?.hook.trimmed,
+        if let tikTokHook = variants.first(where: { $0.platform == .tiktok })?.hook.strippingHTMLTags,
            !tikTokHook.isEmpty {
             return tikTokHook
         }
-        if let firstHook = variants.map(\.hook).first(where: { !$0.trimmed.isEmpty })?.trimmed {
+        if let firstHook = variants.map(\.hook).first(where: { !$0.strippingHTMLTags.isEmpty })?.strippingHTMLTags {
             return firstHook
         }
         return "Untitled short"
