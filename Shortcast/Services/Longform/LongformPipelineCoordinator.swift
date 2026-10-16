@@ -36,6 +36,7 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
         audioSettings: LongformAudioSettings,
         existingArc: LongformNarrativeArc? = nil,
         llmActs: [LongformActDescriptor]? = nil,
+        cultMoments: [CultMoment] = [],
         workingDirectory: URL? = nil,
         progressHandler: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> LongformBuildResult {
@@ -52,7 +53,8 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
                 concept: concept,
                 movieTitle: movieTitle,
                 targetDuration: 780.0,
-                llmActs: llmActs
+                llmActs: llmActs,
+                cultMoments: cultMoments
             )
         }
 

@@ -125,6 +125,20 @@ struct TMDBService {
         return matches + rest
     }
 
+    /// Ключевые слова фильма (endpoint /movie/{id}/keywords) — для досье фильма и тематического отбора сцен
+    func keywords(movieID: Int) async throws -> [String] {
+        guard !apiKey.trimmed.isEmpty else { throw TMDBError.noAPIKey }
+        guard let request = buildRequest(path: "/movie/\(movieID)/keywords") else {
+            throw TMDBError.noAPIKey
+        }
+        let (data, _) = try await URLSession.shared.data(for: request)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawKeywords = json["keywords"] as? [[String: Any]] else {
+            return []
+        }
+        return rawKeywords.compactMap { $0["name"] as? String }.filter { !$0.trimmed.isEmpty }
+    }
+
     private func resolveCast(movieId: Int) async -> [String] {
         guard let request = buildRequest(path: "/movie/\(movieId)/credits", queryItems: [URLQueryItem(name: "language", value: "ru-RU")]) else { return [] }
         guard let (data, _) = try? await URLSession.shared.data(for: request),

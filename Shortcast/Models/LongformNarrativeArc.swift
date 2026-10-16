@@ -43,6 +43,8 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
     var acts: [LongformAct]
     var summary: String
     var mood: String
+    /// Подтверждённые культовые моменты, влиявшие на отбор сцен (сохраняются для пересборок)
+    var cultMoments: [CultMoment]
 
     var segments: [TimeSegment] {
         acts.flatMap(\.segments)
@@ -52,13 +54,18 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
         segments.reduce(0) { $0 + $1.duration }
     }
 
+    enum CodingKeys: String, CodingKey {
+        case id, movieTitle, concept, acts, summary, mood, cultMoments
+    }
+
     init(
         id: String = UUID().uuidString,
         movieTitle: String,
         concept: ThematicConcept,
         acts: [LongformAct],
         summary: String,
-        mood: String = "dramatic"
+        mood: String = "dramatic",
+        cultMoments: [CultMoment] = []
     ) {
         self.id = id
         self.movieTitle = movieTitle
@@ -66,5 +73,17 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
         self.acts = acts
         self.summary = summary
         self.mood = mood
+        self.cultMoments = cultMoments
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        movieTitle = try container.decode(String.self, forKey: .movieTitle)
+        concept = try container.decode(ThematicConcept.self, forKey: .concept)
+        acts = try container.decode([LongformAct].self, forKey: .acts)
+        summary = try container.decode(String.self, forKey: .summary)
+        mood = try container.decode(String.self, forKey: .mood)
+        cultMoments = try container.decodeIfPresent([CultMoment].self, forKey: .cultMoments) ?? []
     }
 }

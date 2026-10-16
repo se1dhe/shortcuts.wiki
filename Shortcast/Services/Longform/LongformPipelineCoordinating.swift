@@ -69,6 +69,7 @@ protocol LongformPipelineCoordinating: Sendable {
         audioSettings: LongformAudioSettings,
         existingArc: LongformNarrativeArc?,
         llmActs: [LongformActDescriptor]?,
+        cultMoments: [CultMoment],
         workingDirectory: URL?,
         progressHandler: (@Sendable (Double, String) -> Void)?
     ) async throws -> LongformBuildResult
@@ -79,6 +80,7 @@ protocol LongformPipelineCoordinating: Sendable {
         transcript: Transcript,
         concept: ThematicConcept,
         audioSettings: LongformAudioSettings,
+        cultMoments: [CultMoment],
         workingDirectory: URL?,
         progressHandler: (@Sendable (Double, String) -> Void)?
     ) async throws -> LongformBuildResult
@@ -130,6 +132,7 @@ extension LongformPipelineCoordinating {
         transcript: Transcript,
         concept: ThematicConcept,
         audioSettings: LongformAudioSettings,
+        cultMoments: [CultMoment] = [],
         workingDirectory: URL?,
         progressHandler: (@Sendable (Double, String) -> Void)?
     ) async throws -> LongformBuildResult {
@@ -141,6 +144,7 @@ extension LongformPipelineCoordinating {
             audioSettings: audioSettings,
             existingArc: nil,
             llmActs: nil,
+            cultMoments: cultMoments,
             workingDirectory: workingDirectory,
             progressHandler: progressHandler
         )
@@ -152,6 +156,7 @@ extension LongformPipelineCoordinating {
         transcript: Transcript,
         concept: ThematicConcept,
         audioSettings: LongformAudioSettings,
+        cultMoments: [CultMoment] = [],
         progressHandler: (@Sendable (Double, String) -> Void)?
     ) async throws -> LongformBuildResult {
         try await buildLongformVideo(
@@ -160,6 +165,7 @@ extension LongformPipelineCoordinating {
             transcript: transcript,
             concept: concept,
             audioSettings: audioSettings,
+            cultMoments: cultMoments,
             workingDirectory: nil,
             progressHandler: progressHandler
         )

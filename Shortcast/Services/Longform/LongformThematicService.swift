@@ -113,6 +113,25 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
         genres: [String] = [],
         modelManager: ModelManager? = nil
     ) async throws -> ThematicAnalysisResult {
+        try await discoverThematicAnalysis(
+            from: transcript,
+            movieTitle: movieTitle,
+            movieOverview: movieOverview,
+            genres: genres,
+            modelManager: modelManager,
+            dossier: nil
+        )
+    }
+
+    /// То же анализ, но с интернет-досье фильма (Википедия + ключевые слова TMDB) в промпте модели
+    func discoverThematicAnalysis(
+        from transcript: Transcript,
+        movieTitle: String,
+        movieOverview: String? = nil,
+        genres: [String] = [],
+        modelManager: ModelManager? = nil,
+        dossier: FilmDossier?
+    ) async throws -> ThematicAnalysisResult {
         let sampleText = Self.stratifiedThematicSample(from: transcript)
 
         // 1. Всегда запускаем Director LLM на реальном транскрипте Whisper, если доступен modelManager
@@ -122,7 +141,8 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
                 transcriptSample: sampleText,
                 movieTitle: movieTitle,
                 movieOverview: movieOverview,
-                genres: genres
+                genres: genres,
+                dossier: dossier
             ) {
                 return aiResult
             }

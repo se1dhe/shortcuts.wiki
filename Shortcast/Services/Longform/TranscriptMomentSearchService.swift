@@ -250,6 +250,54 @@ struct TranscriptMomentSearchService: TranscriptMomentSearchingProtocol {
         return matches
     }
 
+    // MARK: - Культовые моменты (локация и валидация цитат)
+
+    /// Порог подтверждения цитаты: «уровень ≥50% слов» существующей шкалы нечёткого поиска
+    static let momentMatchThreshold: Double = 40.0
+
+    /// Находит фрагмент цитаты в транскрипте нечётким поиском и возвращает
+    /// непрерывный временной диапазон лучшего совпадения вместе с его оценкой
+    func locateQuote(_ fragment: String, in transcript: Transcript) -> (ClosedRange<Double>, Double)? {
+        let matches = searchMoments(
+            query: fragment,
+            in: transcript.segments,
+            contextPaddingBefore: 0.0,
+            contextPaddingAfter: 0.0
+        )
+        guard let best = matches.first else { return nil }
+        return (best.start ... best.end, best.score)
+    }
+
+    /// Валидирует предложенные LLM моменты против реальной транскрипции Whisper:
+    /// для каждого момента перебирает варианты цитат, оставляет лучшее совпадение
+    /// не ниже порога (matchedRange/matchScore); моменты без подтверждения отбрасываются
+    func validateMoments(_ moments: [CultMoment], in transcript: Transcript) -> [CultMoment] {
+        var validated: [CultMoment] = []
+        validated.reserveCapacity(moments.count)
+
+        for moment in moments {
+            var bestRange: ClosedRange<Double>?
+            var bestScore: Double = 0.0
+
+            for fragment in moment.quoteFragments {
+                guard let located = locateQuote(fragment, in: transcript),
+                      located.1 >= Self.momentMatchThreshold,
+                      located.1 > bestScore else {
+                    continue
+                }
+                bestRange = located.0
+                bestScore = located.1
+            }
+
+            guard let bestRange else { continue }
+            var confirmed = moment
+            confirmed.matchedRange = TimeRange(bestRange)
+            confirmed.matchScore = bestScore
+            validated.append(confirmed)
+        }
+        return validated
+    }
+
     // MARK: - Private Evaluation & Matching
 
     private func evaluateMatch(

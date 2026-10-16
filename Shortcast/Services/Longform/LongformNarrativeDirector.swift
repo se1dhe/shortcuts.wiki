@@ -8,7 +8,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         concept: ThematicConcept,
         movieTitle: String,
         targetDuration: Double = 780.0,
-        llmActs: [LongformActDescriptor]? = nil
+        llmActs: [LongformActDescriptor]? = nil,
+        cultMoments: [CultMoment] = []
     ) async throws -> LongformNarrativeArc {
         // Пол 480с (8 мин) гарантирует минимальный хронометраж эссе, потолок 900с (15 мин) сдерживает перебор
         let clampedTarget = min(max(targetDuration, 480.0), 900.0)
@@ -20,7 +21,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                 movieTitle: movieTitle,
                 concept: concept,
                 targetDuration: clampedTarget,
-                llmActs: llmActs
+                llmActs: llmActs,
+                cultMoments: cultMoments
             )
         }
 
@@ -55,7 +57,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             targetDuration: durAct1,
             concept: concept,
             actType: .hook,
-            chainCeiling: chainCeiling
+            chainCeiling: chainCeiling,
+            cultMoments: cultMoments
         )
         usedRanges.append(contentsOf: act1Segs)
         lastActEnd = act1Segs.map(\.end).max() ?? 0.0
@@ -71,7 +74,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             targetDuration: durAct2,
             concept: concept,
             actType: .downfall,
-            chainCeiling: chainCeiling
+            chainCeiling: chainCeiling,
+            cultMoments: cultMoments
         )
         usedRanges.append(contentsOf: act2Segs)
         lastActEnd = act2Segs.map(\.end).max() ?? lastActEnd
@@ -87,7 +91,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             targetDuration: durAct3,
             concept: concept,
             actType: .struggle,
-            chainCeiling: chainCeiling
+            chainCeiling: chainCeiling,
+            cultMoments: cultMoments
         )
         usedRanges.append(contentsOf: act3Segs)
         lastActEnd = act3Segs.map(\.end).max() ?? lastActEnd
@@ -103,7 +108,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             targetDuration: durAct4,
             concept: concept,
             actType: .catharsis,
-            chainCeiling: chainCeiling
+            chainCeiling: chainCeiling,
+            cultMoments: cultMoments
         )
         usedRanges.append(contentsOf: act4Segs)
 
@@ -141,7 +147,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             concept: concept,
             acts: acts,
             summary: "Сквозное 4-актное эссе «\(concept.word)» по фильму «\(movieTitle)»",
-            mood: "dramatic"
+            mood: "dramatic",
+            cultMoments: cultMoments
         )
     }
 
@@ -162,8 +169,15 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         actType: LongformActType,
         allowChaining: Bool = true,
         chainCeiling: Double = .infinity,
-        minRangeDuration: Double? = nil
+        minRangeDuration: Double? = nil,
+        cultMoments: [CultMoment] = []
     ) -> [TimeSegment] {
+        // Калибровка против существующего множителя ×50 тематических очков:
+        // полное перекрытие окна подтверждённым моментом ≈ 0.8 очка тематического слова
+        let cultMomentBoost: Double = 40.0
+        // Стебли цитат подтверждённых моментов идут в тематический пул с весом ×1.5 (2 × 1.5 = 3 очка за слово)
+        let cultQuoteMatchPoints = 3
+
         let candidates = allSegments.filter {
             $0.start >= max(window.lowerBound, minStartTime) && $0.start <= window.upperBound
         }
@@ -178,6 +192,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         let thematicKeywords = extractThematicKeywords(for: concept)
         let dramaticKeywords = actDramaticKeywords(for: actType)
         let coreWord = concept.word.lowercased()
+        let cultStems = cultQuoteStems(for: cultMoments)
 
         var bestStartIdx = -1
         var bestLength = 0
@@ -189,6 +204,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             var wordCount = 0
             var thematicMatchPoints = 0
             var dramaticBeatCount = 0
+            var cultQuoteHits = 0
             var fillerCount = 0
             var calmIntroBonus = 0.0
             var panicPenalty = 0.0
@@ -220,6 +236,13 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                 for kw in thematicKeywords {
                     if lowerText.contains(kw) {
                         thematicMatchPoints += 2
+                    }
+                }
+
+                // 1.1 Стебли цитат подтверждённых культовых моментов (вес ×1.5 к обычному тематическому слову)
+                for stem in cultStems {
+                    if lowerText.contains(stem) {
+                        cultQuoteHits += cultQuoteMatchPoints
                     }
                 }
 
@@ -298,22 +321,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                     }
                 }
 
-                // 5. Для Акта 4 (Катарсис): бонус за ключевые философские цитаты-откровения фильма
-                if actType == .catharsis {
-                    let revelationKeywords = [
-                        "он — это ты", "он это ты", "разводк", "лучшая разводка",
-                        "заставил тебя поверить", "шахматн", "правила игры", "враг внутри",
-                        "поверить, что он", "поверить что он", "победа над собой"
-                    ]
-                    for rk in revelationKeywords {
-                        if lowerText.contains(rk) {
-                            thematicMatchPoints += 25
-                        }
-                    }
-                }
-
-                // 6. Штраф за пустые короткие междометия
-                if words <= 2 && thematicMatchPoints == 0 {
+                // 5. Штраф за пустые короткие междометия (цитата культового момента не считается пустой)
+                if words <= 2 && thematicMatchPoints == 0 && cultQuoteHits == 0 {
                     fillerCount += 1
                 }
 
@@ -368,6 +377,16 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                 continue
             }
 
+            // Буст за пересечение с подтверждённым культовым моментом: доля пересечения окна × cultMomentBoost
+            var cultOverlapBoost = 0.0
+            for moment in cultMoments {
+                guard let matched = moment.matchedRange else { continue }
+                let intersection = min(matched.end, candidateRange.end) - max(matched.start, candidateRange.start)
+                guard intersection > 0, candidateRange.duration > 0 else { continue }
+                let overlapFraction = max(0.0, min(1.0, intersection / candidateRange.duration))
+                cultOverlapBoost = max(cultOverlapBoost, cultMomentBoost * overlapFraction)
+            }
+
             let durationFillRatio = min(1.0, currDur / targetDuration)
             let speechDensity = currDur > 0 ? Double(wordCount) / currDur : 0.0
 
@@ -390,6 +409,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
 
             // Итоговый скор: максимальный вес отдается репликам по выбранной теме
             let score = (Double(thematicMatchPoints) * 50.0)
+                + (Double(cultQuoteHits) * 50.0)
+                + cultOverlapBoost
                 + (Double(dramaticBeatCount) * 14.0)
                 + (Double(wordCount) * 0.3)
                 + densityScore
@@ -511,6 +532,25 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                 }
                 guard !chainCandidates.isEmpty else { break }
 
+                // Первый проход цепочки: неиспользованная сцена, пересекающая подтверждённый
+                // культовый момент (дистанция 45с и буфер overlapsAny действуют через chainMinStartTime
+                // и extendedUsed) — приоритет перед общим проходом по лучшему скору
+                if let cultScene = nextCultScene(
+                    among: chainCandidates,
+                    moments: cultMoments,
+                    used: extendedUsed,
+                    minDuration: minChainSceneDuration,
+                    maxDuration: remainingBudget * 2.2
+                ) {
+                    if isAct4 {
+                        resultSegments.insert(cultScene, at: 0)
+                    } else {
+                        resultSegments.append(cultScene)
+                    }
+                    extendedUsed.append(cultScene)
+                    continue
+                }
+
                 let additionalSegments = selectCohesiveSegments(
                     from: allSegments,
                     in: chainLower ... chainUpper,
@@ -521,7 +561,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                     actType: actType,
                     allowChaining: false,
                     chainCeiling: chainCeiling,
-                    minRangeDuration: minChainSceneDuration
+                    minRangeDuration: minChainSceneDuration,
+                    cultMoments: cultMoments
                 )
                 guard let next = additionalSegments.first, next.duration >= minChainSceneDuration, !overlapsAny(range: next, in: extendedUsed) else {
                     break
@@ -554,6 +595,43 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         let timeSeg = TimeSegment(start: range.lowerBound, end: range.upperBound)
         let refined = detector.refineSceneBoundary(range: timeSeg, maxAllowedDuration: maxAllowedDuration, in: segments)
         return refined.start..<refined.end
+    }
+
+    /// Стебли (первые 5 символов) слов цитат подтверждённых культовых моментов —
+    /// нечувствительны к морфологии русского/английского, как и тематические стебли
+    private func cultQuoteStems(for moments: [CultMoment]) -> [String] {
+        var stems = Set<String>()
+        for moment in moments where moment.matchedRange != nil {
+            for fragment in moment.quoteFragments {
+                let tokens = fragment.lowercased()
+                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                    .filter { $0.count >= 4 }
+                for token in tokens {
+                    stems.insert(String(token.prefix(5)))
+                }
+            }
+        }
+        return Array(stems)
+    }
+
+    /// Собирает сцену из реплик, пересекающих подтверждённый культовый момент,
+    /// если она свободна (overlapsAny с буфером) и укладывается в лимиты цепочки
+    private func nextCultScene(
+        among candidates: [TranscriptSegment],
+        moments: [CultMoment],
+        used: [TimeSegment],
+        minDuration: Double,
+        maxDuration: Double
+    ) -> TimeSegment? {
+        for moment in moments {
+            guard let matched = moment.matchedRange else { continue }
+            let touching = candidates.filter { $0.end > matched.start && $0.start < matched.end }
+            guard let first = touching.first, let last = touching.last else { continue }
+            let scene = TimeSegment(start: first.start, end: min(last.end, first.start + maxDuration))
+            guard scene.duration >= minDuration, !overlapsAny(range: scene, in: used) else { continue }
+            return scene
+        }
+        return nil
     }
 
     private func extractThematicKeywords(for concept: ThematicConcept) -> [String] {
@@ -742,7 +820,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         movieTitle: String,
         concept: ThematicConcept,
         targetDuration: Double,
-        llmActs: [LongformActDescriptor]? = nil
+        llmActs: [LongformActDescriptor]? = nil,
+        cultMoments: [CultMoment] = []
     ) -> LongformNarrativeArc {
         let durAct1 = targetDuration * 0.12
         let durAct2 = targetDuration * 0.33
@@ -787,7 +866,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             movieTitle: movieTitle,
             concept: concept,
             acts: [act1, act2, act3, act4],
-            summary: "Сквозная арка по фильму \(movieTitle)"
+            summary: "Сквозная арка по фильму \(movieTitle)",
+            cultMoments: cultMoments
         )
     }
 }

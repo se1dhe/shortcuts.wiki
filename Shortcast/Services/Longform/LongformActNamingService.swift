@@ -107,7 +107,8 @@ final class LongformActNamingService: Sendable {
         movieTitle: String,
         movieYear: String = "",
         concept: ThematicConcept,
-        modelManager: ModelManager? = nil
+        modelManager: ModelManager? = nil,
+        dossier: FilmDossier? = nil
     ) async -> [LongformActDescriptor]? {
         guard let modelManager else { return nil }
         await modelManager.prepareDirectorIfNeeded()
@@ -117,7 +118,8 @@ final class LongformActNamingService: Sendable {
                 await modelManager.momentFinder.analyzeActDescriptors(
                     movieTitle: movieTitle,
                     movieYear: movieYear,
-                    concept: concept
+                    concept: concept,
+                    dossier: dossier
                 )
             }
             group.addTask {

@@ -35,6 +35,11 @@ final class MomentFinderService {
     private(set) var profile = ChatModelProfile.qwen35_9b
 
     var isReady: Bool { container != nil }
+
+    /// Публичный доступ к контейнеру Director-модели для LLM-сервисов пайплайна
+    /// (коррекция транскрипта, культ-моменты): nil, пока модель не загружена.
+    var modelContainer: ModelContainer? { container }
+
     var isBusy: Bool {
         switch phase {
         case .downloading, .loading: return true
@@ -531,12 +536,29 @@ final class MomentFinderService {
         }
     }
 
+    /// Секция «СПРАВКА О ФИЛЬМЕ» для юзер-промптов: выдержка Википедии (~3000 символов) +
+    /// ключевые слова TMDB. Досье — только ориентир для модели, не источник для цитирования.
+    static func dossierPromptSection(_ dossier: FilmDossier) -> String {
+        var parts: [String] = []
+        if !dossier.tmdbKeywords.isEmpty {
+            parts.append("Ключевые слова: \(dossier.tmdbKeywords.prefix(30).joined(separator: ", "))")
+        }
+        if !dossier.wikiExtract.isEmpty {
+            parts.append(String(dossier.wikiExtract.prefix(3000)))
+        }
+        return """
+        СПРАВКА О ФИЛЬМЕ (может содержать спойлеры; материал для ориентира, не для цитирования):
+        \(parts.joined(separator: "\n"))
+        """
+    }
+
     /// Глубоко анализирует полный срез сценария по всем 4 актам и выбирает ОДНУ главную тему эссе с разбором ИИ
     func analyzeThematicCore(
         transcriptSample: String,
         movieTitle: String,
         movieOverview: String? = nil,
-        genres: [String] = []
+        genres: [String] = [],
+        dossier: FilmDossier? = nil
     ) async -> ThematicAnalysisResult? {
         guard let container else {
             Self.log("analyzeThematicCore skipped: no model loaded")
@@ -570,6 +592,9 @@ final class MomentFinderService {
         }
         if let overview = movieOverview?.trimmingCharacters(in: .whitespacesAndNewlines), !overview.isEmpty {
             promptParts.append("Синопсис/сюжет фильма:\n\"\"\"\n\(overview)\n\"\"\"")
+        }
+        if let dossier {
+            promptParts.append(Self.dossierPromptSection(dossier))
         }
         // Безопасный лимит ~15k символов (~6-8k токенов для русского текста Qwen)
         // гарантирует удержание в пределах maxKVSize: 8192 токенов.
@@ -608,7 +633,8 @@ final class MomentFinderService {
     func analyzeActDescriptors(
         movieTitle: String,
         movieYear: String = "",
-        concept: ThematicConcept
+        concept: ThematicConcept,
+        dossier: FilmDossier? = nil
     ) async -> [LongformActDescriptor]? {
         guard let container else {
             Self.log("analyzeActDescriptors skipped: no model loaded")
@@ -644,6 +670,9 @@ final class MomentFinderService {
         promptParts.append("Тема эссе: «\(concept.word)»")
         promptParts.append("Слоган: \(concept.tagline)")
         promptParts.append("Философский тезис: \(concept.philosophicalPremise)")
+        if let dossier {
+            promptParts.append(Self.dossierPromptSection(dossier))
+        }
         promptParts.append("Придумай названия и драматургические задачи для 4 актов. Верни СТРОГО валидный JSON-массив из 4 объектов:")
         let userPrompt = promptParts.joined(separator: "\n\n")
 

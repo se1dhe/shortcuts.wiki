@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import SwiftUI
 import AVFoundation
+import MLXLMCommon
 
 /// Drives the main window's state machine. Two flows share it:
 ///  - short video → one set of editable variants → publish (the original path).
@@ -417,6 +418,117 @@ final class WorkspaceModel {
         }
     }
 
+    // MARK: - LLM-коррекция транскрипта Whisper (все три пайплайна)
+
+    /// Стартовая подсказка Whisper (≤200 символов) из идентификации фильма:
+    /// оригинальное/русское название + до 5 имён героев — подтягивает терминологию
+    /// дубляжа и имена собственные в распознавание. Без идентификации — nil.
+    private static func whisperInitialPrompt(for identity: MovieIdentity?) -> String? {
+        guard let identity else { return nil }
+        var parts: [String] = []
+        let original = identity.originalTitle?.trimmed ?? ""
+        let title = original.isEmpty ? identity.title.trimmed : original
+        if !title.isEmpty { parts.append(title) }
+        for character in identity.characters.prefix(5) {
+            let name = character.trimmed
+            if !name.isEmpty { parts.append(name) }
+        }
+        let prompt = parts.joined(separator: ", ")
+        return prompt.isEmpty ? nil : String(prompt.prefix(200))
+    }
+
+    /// Одна LLM-правка транскрипта для всех пайплайнов: подозрительные сегменты Whisper →
+    /// Director-модель → исправленный текст. Пары правок копятся в глоссарии проекта,
+    /// сайдкар SRT перезаписывается, проект сохраняется. Без модели или при любом сбое
+    /// возвращает исходный транскрипт — тихая деградация, как будто коррекции не было.
+    private func correctedTranscriptIfPossible(
+        _ transcript: Transcript,
+        videoURL: URL,
+        identity: MovieIdentity?,
+        modelManager: ModelManager
+    ) async -> Transcript {
+        guard !transcript.segments.isEmpty,
+              let container = modelManager.momentFinder.modelContainer else {
+            return transcript
+        }
+
+        let s = modelManager.momentFinder.profile.sampling
+        var params = GenerateParameters(
+            maxTokens: 2048,
+            temperature: 0.2,
+            topP: s.topP,
+            topK: s.topK,
+            minP: s.minP,
+            repetitionPenalty: s.repetitionPenalty)
+        params.maxKVSize = s.maxKVSize
+        params.kvBits = s.kvBits
+
+        // Одна сессия на вызов (sending): после передачи в сервис не переиспользуем.
+        let session = ChatSession(
+            container,
+            instructions: """
+            Ты исправляешь ошибки автоматического распознавания речи в транскрипте фильма. \
+            Исправляй ТОЛЬКО явные ошибки распознавания (неверные слова, опечатки): не переписывай стиль, \
+            не переводи, сохраняй язык и порядок фраз. Отвечай СТРОГО в формате, который запросил пользователь.
+            """,
+            generateParameters: params,
+            additionalContext: ["enable_thinking": false])
+
+        let result = await TranscriptCorrectionService().corrected(
+            transcript,
+            movieTitle: identity?.title,
+            glossary: self.currentProject?.correctionGlossary ?? CorrectionGlossary(),
+            llm: session)
+
+        guard !result.applied.isEmpty else {
+            Self.log("transcript correction: no changes")
+            return transcript
+        }
+
+        var glossary = self.currentProject?.correctionGlossary ?? CorrectionGlossary()
+        for pair in result.applied {
+            glossary.append(original: pair.original, corrected: pair.corrected)
+        }
+        self.currentProject?.correctionGlossary = glossary
+        if let project = self.currentProject {
+            try? await filmProjectService.saveProject(project)
+        }
+        TranscriptionService.saveSidecar(transcript: result.transcript, for: videoURL)
+        Self.log("transcript correction: \(result.applied.count) segment(s) fixed, glossary=\(glossary.entries.count) entries")
+        return result.transcript
+    }
+
+    /// «tmdb-12345» → 12345; любой другой id → nil
+    private static func tmdbNumericId(from rawID: String?) -> Int? {
+        guard let rawID, rawID.hasPrefix("tmdb-") else { return nil }
+        return Int(rawID.dropFirst("tmdb-".count))
+    }
+
+    /// Копит пары «распознано → правильно» из ручных правок субтитров эссе в глоссарий проекта.
+    /// Диф против ОРИГИНАЛЬНОГО текста транскрипта (storedTranscript до замены): только реально
+    /// изменённые и непустые фразы с обеих сторон. Проект сохраняется при первой же паре.
+    private func accumulateEditedPhrasesIntoGlossary(updatedSegments: [TranscriptSegment]) {
+        guard let original = storedTranscript?.segments, !updatedSegments.isEmpty else { return }
+        var glossary = currentProject?.correctionGlossary ?? CorrectionGlossary()
+        var changed = 0
+        for (index, updated) in updatedSegments.enumerated() {
+            guard index < original.count else { break }
+            let before = original[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let after = updated.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !before.isEmpty, !after.isEmpty, before != after else { continue }
+            glossary.append(original: before, corrected: after)
+            changed += 1
+        }
+        guard changed > 0 else { return }
+        currentProject?.correctionGlossary = glossary
+        Self.log("glossary: +\(changed) edit(s) from subtitle editor, total \(glossary.entries.count) entries")
+        Task {
+            if let project = self.currentProject {
+                try? await self.filmProjectService.saveProject(project)
+            }
+        }
+    }
+
     // MARK: - Long-form Flow (YouTube 16:9 Thematic Essays in Shortcast Cinema style)
 
     private func startLongformPipeline(job newJob: VideoJob, modelManager: ModelManager, settings: AppSettings) async {
@@ -475,27 +587,36 @@ final class WorkspaceModel {
             }
 
             // 2. Транскрипция фильма через WhisperKit (или кэш проекта)
-            let transcript: Transcript
+            let rawTranscript: Transcript
+            let usedCachedTranscript: Bool
             if let cached = self.storedTranscript ?? self.currentProject?.transcript {
-                transcript = cached
+                rawTranscript = cached
+                usedCachedTranscript = true
                 self.storedTranscript = cached
                 Self.log("Using cached transcript for longform: \(cached.segments.count) segments")
             } else {
+                usedCachedTranscript = false
                 self.progressTracker.startTranscription(totalSeconds: newJob.durationSeconds)
-                transcript = try await transcription.transcript(
+                rawTranscript = try await transcription.transcript(
                     for: newJob.url,
                     languageHint: settings.languageOverride,
-                    modelCacheDir: settings.workingDirectory?.appendingPathComponent("huggingface")
+                    modelCacheDir: settings.workingDirectory?.appendingPathComponent("huggingface"),
+                    initialPrompt: Self.whisperInitialPrompt(for: movie)
                 ) { @Sendable [weak self] sec in
                     Task { @MainActor in
                         self?.progressTracker.updateTranscriptionProgress(processedSeconds: sec)
                     }
                 }
-                self.storedTranscript = transcript
-                self.currentProject?.transcript = transcript
-                if let project = self.currentProject {
-                    try? await filmProjectService.saveProject(project)
-                }
+            }
+
+            // 2.1. Локальная LLM-правка подозрительных сегментов ДО любых потребителей транскрипта
+            let transcript = await correctedTranscriptIfPossible(
+                rawTranscript, videoURL: newJob.url, identity: movie, modelManager: modelManager)
+            self.storedTranscript = transcript
+            self.currentProject?.transcript = transcript
+            if !usedCachedTranscript || rawTranscript != transcript,
+               let project = self.currentProject {
+                try? await filmProjectService.saveProject(project)
             }
 
             // 2.5. Если фильм не был точно определен на этапе 1, анализируем диалоги через эвристику / LLM + TMDB
@@ -547,6 +668,23 @@ final class WorkspaceModel {
                 }
             }
 
+            // 2.6. Интернет-досье фильма (Википедия + ключевые слова TMDB): офлайн/сбой → nil,
+            // пайплайн продолжается без досье
+            if let identity = self.detectedMovie ?? movie {
+                let dossier = await FilmKnowledgeService().fetchDossier(
+                    title: identity.title,
+                    originalTitle: identity.originalTitle,
+                    year: Int(identity.year),
+                    tmdbId: Self.tmdbNumericId(from: identity.id),
+                    tmdbAPIKey: settings.tmdbAPIKey)
+                if let dossier {
+                    self.currentProject?.filmDossier = dossier
+                    Self.log("film dossier fetched: \(dossier.wikiExtract.count) chars wiki, \(dossier.tmdbKeywords.count) keywords")
+                } else {
+                    Self.log("film dossier unavailable (offline / no sources) — continuing without it")
+                }
+            }
+
             self.currentProject?.tmdbMetadata = self.detectedMovie
             if let project = self.currentProject {
                 try? await filmProjectService.saveProject(project)
@@ -578,7 +716,8 @@ final class WorkspaceModel {
                     movieTitle: effectiveMovieTitle,
                     movieOverview: movie?.overview,
                     genres: movie?.genres ?? [],
-                    modelManager: modelManager
+                    modelManager: modelManager,
+                    dossier: self.currentProject?.filmDossier
                 )
                 self.thematicAnalysis = analysis
                 self.thematicReasoning = analysis.aiReasoning
@@ -650,6 +789,7 @@ final class WorkspaceModel {
         updatedSegments: [TranscriptSegment],
         settings: AppSettings
     ) {
+        accumulateEditedPhrasesIntoGlossary(updatedSegments: updatedSegments)
         if let stored = storedTranscript {
             self.storedTranscript = Transcript(segments: updatedSegments, language: stored.language)
         }
@@ -695,6 +835,7 @@ final class WorkspaceModel {
         existingResult: LongformBuildResult,
         settings: AppSettings
     ) {
+        accumulateEditedPhrasesIntoGlossary(updatedSegments: updatedSegments)
         if let stored = storedTranscript {
             self.storedTranscript = Transcript(segments: updatedSegments, language: stored.language)
         }
@@ -715,6 +856,15 @@ final class WorkspaceModel {
     ) {
         pipelineTask?.cancel()
         Self.log("regenerateLongformFromScratch: concept=\(concept.word) movie=\(movieTitle)")
+        // Свежая режиссура под ту же тему — сбрасываем культ-моменты,
+        // чтобы сборка заново предложила их под новый концепт
+        if var project = self.currentProject, project.cultMoments != nil {
+            project.cultMoments = nil
+            self.currentProject = project
+            Task {
+                try? await self.filmProjectService.saveProject(project)
+            }
+        }
         confirmLongformConceptInternal(
             concept,
             confirmedMovieTitle: movieTitle,
@@ -766,6 +916,7 @@ final class WorkspaceModel {
                     concept: concept,
                     audioSettings: audioSettings,
                     existingArc: existingArc,
+                    cultMoments: existingArc.cultMoments,
                     workingDirectory: workDir
                 ) { [weak self] frac, step in
                     Task { @MainActor in
@@ -845,11 +996,39 @@ final class WorkspaceModel {
                         movieTitle: finalMovieTitle,
                         movieYear: detectedMovie?.year ?? "",
                         concept: concept,
-                        modelManager: modelManager
+                        modelManager: modelManager,
+                        dossier: self.currentProject?.filmDossier
                     )
                 } else {
                     llmActs = nil
                 }
+
+                // Культовые моменты фильма строго под УТВЕРЖДЁННУЮ тему: предложение LLM +
+                // подтверждение нечётким поиском по транскрипту (score < 40 отбрасываются).
+                // Сервисы деградируют к [] при любом сбое → тогда берём сохранённые моменты.
+                let transcriptSample = LongformThematicService.stratifiedThematicSample(from: transcript)
+                let proposed = await CultMomentProposalService().proposeMoments(
+                    movieTitle: finalMovieTitle,
+                    year: Int(detectedMovie?.year ?? ""),
+                    concept: concept,
+                    transcriptSample: transcriptSample,
+                    dossier: self.currentProject?.filmDossier,
+                    llm: modelManager?.momentFinder.modelContainer
+                )
+                let validatedMoments = TranscriptMomentSearchService().validateMoments(proposed, in: transcript)
+                let cultMoments: [CultMoment]
+                if validatedMoments.isEmpty {
+                    cultMoments = self.currentProject?.cultMoments ?? []
+                    Self.log("cult moments: none confirmed for «\(concept.word)» — using \(cultMoments.count) stored")
+                } else {
+                    cultMoments = validatedMoments
+                    self.currentProject?.cultMoments = validatedMoments
+                    Self.log("cult moments: \(validatedMoments.count) confirmed by transcript")
+                }
+                if let project = self.currentProject {
+                    try? await self.filmProjectService.saveProject(project)
+                }
+
                 let coordinator = LongformPipelineCoordinator()
                 let result = try await coordinator.buildLongformVideo(
                     sourceURL: currentJob.url,
@@ -859,6 +1038,7 @@ final class WorkspaceModel {
                     audioSettings: audioSettings,
                     existingArc: nil,
                     llmActs: llmActs,
+                    cultMoments: cultMoments,
                     workingDirectory: workDir
                 ) { [weak self] frac, step in
                     Task { @MainActor in
@@ -1022,9 +1202,14 @@ final class WorkspaceModel {
                 // 1. Transcribe (for subtitle segments + captioning).
                 let transcript: Transcript?
                 if needsTranscription {
-                    transcript = try await transcription.transcript(
+                    let identity = self.detectedMovie ?? self.currentProject?.tmdbMetadata
+                    let rawTranscript = try await transcription.transcript(
                         for: job.url, languageHint: settings.languageOverride,
-                        modelCacheDir: settings.workingDirectory?.appendingPathComponent("huggingface"))
+                        modelCacheDir: settings.workingDirectory?.appendingPathComponent("huggingface"),
+                        initialPrompt: Self.whisperInitialPrompt(for: identity))
+                    // LLM-правка подозрительных сегментов до создания клипа и подписей
+                    transcript = await correctedTranscriptIfPossible(
+                        rawTranscript, videoURL: job.url, identity: identity, modelManager: modelManager)
                 } else {
                     transcript = nil
                 }
@@ -1192,13 +1377,17 @@ final class WorkspaceModel {
                 phase = .transcribing
                 progressTracker.startTranscription(totalSeconds: job.durationSeconds)
                 let t0 = Date()
-                transcript = try await transcription.transcript(
+                let rawTranscript = try await transcription.transcript(
                     for: job.url, languageHint: settings.languageOverride,
-                    modelCacheDir: settings.workingDirectory?.appendingPathComponent("huggingface")) { @Sendable [weak self] sec in
+                    modelCacheDir: settings.workingDirectory?.appendingPathComponent("huggingface"),
+                    initialPrompt: Self.whisperInitialPrompt(for: movie)) { @Sendable [weak self] sec in
                         Task { @MainActor in
                             self?.progressTracker.updateTranscriptionProgress(processedSeconds: sec)
                         }
                     }
+                // LLM-правка подозрительных сегментов до кэширования и поиска моментов
+                transcript = await correctedTranscriptIfPossible(
+                    rawTranscript, videoURL: job.url, identity: movie, modelManager: modelManager)
                 self.storedTranscript = transcript
                 self.currentProject?.transcript = transcript
                 if let project = self.currentProject {

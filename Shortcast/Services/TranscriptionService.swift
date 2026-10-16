@@ -11,12 +11,18 @@ struct TranscriptSegment: Codable, Sendable, Equatable {
     let end: Double
     let text: String
     let words: [WordTimestamp]
+    /// Whisper per-segment confidence; nil у сегментов из SRT/VTT-сайдкара.
+    /// Optionals — старые закешированные транскрипты без этих полей декодятся как nil.
+    let avgLogprob: Double?
+    let noSpeechProb: Double?
 
-    init(start: Double, end: Double, text: String, words: [WordTimestamp] = []) {
+    init(start: Double, end: Double, text: String, words: [WordTimestamp] = [], avgLogprob: Double? = nil, noSpeechProb: Double? = nil) {
         self.start = start
         self.end = end
         self.text = text.cleanedTranscriptText
         self.words = words
+        self.avgLogprob = avgLogprob
+        self.noSpeechProb = noSpeechProb
     }
 }
 
@@ -111,13 +117,15 @@ final class TranscriptionService {
     /// "es", "Spanish") forces Whisper's decode language; empty = auto-detect.
     /// `modelCacheDir` — if set, WhisperKit downloads its model to this directory
     /// instead of the default `~/Documents/huggingface/`.
-    func transcript(for videoURL: URL, languageHint: String = "", modelCacheDir: URL? = nil, progress: (@Sendable (Double) -> Void)? = nil) async throws -> Transcript {
+    /// `initialPrompt` — стартовая подсказка декодера (название фильма, имена героев);
+    /// применяется только на Whisper-пути, сайдкар её не трогает.
+    func transcript(for videoURL: URL, languageHint: String = "", modelCacheDir: URL? = nil, initialPrompt: String? = nil, progress: (@Sendable (Double) -> Void)? = nil) async throws -> Transcript {
         if let sidecar = Self.findSidecar(for: videoURL),
            let parsed = Self.parseSubtitles(at: sidecar) {
             phase = .ready
             return parsed
         }
-        return try await transcribeOnDevice(videoURL, languageHint: languageHint, modelCacheDir: modelCacheDir, progress: progress)
+        return try await transcribeOnDevice(videoURL, languageHint: languageHint, modelCacheDir: modelCacheDir, initialPrompt: initialPrompt, progress: progress)
     }
 
     /// True when a usable transcript exists without needing Whisper.
@@ -127,7 +135,7 @@ final class TranscriptionService {
 
     // MARK: - WhisperKit path
 
-    private func transcribeOnDevice(_ videoURL: URL, languageHint: String = "", modelCacheDir: URL? = nil, progress: (@Sendable (Double) -> Void)? = nil) async throws -> Transcript {
+    private func transcribeOnDevice(_ videoURL: URL, languageHint: String = "", modelCacheDir: URL? = nil, initialPrompt: String? = nil, progress: (@Sendable (Double) -> Void)? = nil) async throws -> Transcript {
         // Full audio (no cap) → temp .m4a.
         guard let audioURL = try await MediaExtractor.extractAudio(from: videoURL, maxSeconds: nil) else {
             throw TranscriptionError.noAudio
@@ -185,6 +193,12 @@ final class TranscriptionService {
         } else {
             options.detectLanguage = true
         }
+        if let prompt = initialPrompt?.trimmed, !prompt.isEmpty {
+            // WhisperKit 0.9: строкового prompt нет — стартовая подсказка идёт через
+            // DecodingOptions.promptTokens (как в WhisperKitCLI: encode(" " + prompt)).
+            options.promptTokens = whisper.tokenizer?.encode(text: " " + prompt)
+            Self.log("initial prompt set (\(prompt.count) chars)")
+        }
         let results = try await whisper.transcribe(audioPath: audioURL.path, decodeOptions: options) { @Sendable state in
             let windowSecs = Double(state.windowId) * 30.0
             progress?(windowSecs)
@@ -196,7 +210,9 @@ final class TranscriptionService {
             let wordTimings = (seg.words ?? []).map {
                 WordTimestamp(word: $0.word, start: Double($0.start), end: Double($0.end))
             }
-            return TranscriptSegment(start: Double(seg.start), end: Double(seg.end), text: text, words: wordTimings)
+            return TranscriptSegment(
+                start: Double(seg.start), end: Double(seg.end), text: text, words: wordTimings,
+                avgLogprob: Double(seg.avgLogprob), noSpeechProb: Double(seg.noSpeechProb))
         }
         guard !segments.isEmpty else { throw TranscriptionError.empty }
         Self.log("transcribed \(segments.count) segments, language=\(results.first?.language ?? "?")")
@@ -225,7 +241,10 @@ final class TranscriptionService {
         return String(format: "%02d:%02d:%02d,%03d", hrs, mins, secs, ms)
     }
 
-    private static func saveSidecar(transcript: Transcript, for videoURL: URL) {
+    /// Сохраняет SRT-сайдкар рядом с видео (тот же формат, что пишет транскрибация) —
+    /// после LLM-правки wiring-агент перезаписывает сайдкар, и следующие прогоны берут
+    /// исправленный текст без повторного запуска Whisper.
+    static func saveSidecar(transcript: Transcript, for videoURL: URL) {
         let srtContent = formatAsSRT(transcript: transcript)
         let candidate = videoURL.deletingPathExtension().appendingPathExtension("srt")
         
