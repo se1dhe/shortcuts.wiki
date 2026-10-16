@@ -53,7 +53,7 @@ struct DropZoneView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "film.fill")
                                 .foregroundStyle(.yellow)
-                            Text("16:9 YouTube (5–8 мин)")
+                            Text("16:9 YouTube (8–15 мин)")
                                 .font(.callout.weight(.semibold))
                                 .foregroundStyle(.yellow)
                         }

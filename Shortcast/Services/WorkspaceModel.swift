@@ -14,7 +14,7 @@ final class WorkspaceModel {
     /// drop screen rather than guessed from the video's length.
     enum InputMode: String, CaseIterable, Identifiable, Sendable {
         case shorts    // long video → cut into clips → caption each → publish
-        case longform  // фильм → 4-актное кино-эссе (16:9 YouTube, 5-8 мин, Shortcast Cinema)
+        case longform  // фильм → 4-актное кино-эссе (16:9 YouTube, 8-15 мин, Shortcast Cinema)
         case caption   // short video → captions → publish (the original flow)
         case youtube   // search YouTube → download → use the long-video flow
 
@@ -41,7 +41,7 @@ final class WorkspaceModel {
         var dropSubtitle: LocalizedStringKey {
             switch self {
             case .shorts:   "Полный фильм — нейросеть найдет сюжетные арки, нарежет 1:1, наложит сабы и сведет звук"
-            case .longform: "16:9 YouTube (5–8 мин). Нейросеть выявит лейтмотив (терпение, гнев, гений), соберет 4 акта и наложит саундтрек"
+            case .longform: "16:9 YouTube (8–15 мин). Нейросеть выявит лейтмотив (терпение, гнев, гений), соберет 4 акта и наложит саундтрек"
             case .caption:  "До 60 секунд — ролик для TikTok, Reels или YouTube Shorts"
             case .youtube:  "Поиск видео по теме, загрузка и последующий монтаж на Mac"
             }

@@ -195,7 +195,7 @@ struct ThematicConceptSelectionSheet: View {
                 }
                 .frame(maxWidth: 540)
 
-                Text("Нейросеть проанализировала диалоги и выбрала фундаментальную тему для 5–8 минутного ролика:")
+                Text("Нейросеть проанализировала диалоги и выбрала фундаментальную тему для 8–15 минутного ролика:")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
