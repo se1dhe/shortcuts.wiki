@@ -295,6 +295,66 @@ struct SentenceBoundaryTests {
         )
     }
 
+    @Test("Real-movie density (median cluster ~7s, sparse tail) still fills an 8+ minute arc")
+    func testRealMovieDensityBuildsEightMinuteArc() async throws {
+        // Профиль плотности «Бегущего по лезвию 2049»: речь занимает ~15% хронометража,
+        // связки реплик по 9-14с разделены паузами 8с (естественные биты одной сцены),
+        // первая половина фильма разговорная, хвост — почти без диалогов.
+        // Старые лимиты (gap 6.5с, минимум сцены 18-20с, 3 цепочки) давали на таком
+        // профиле лишь ~435с вместо 480.
+        var segments: [TranscriptSegment] = []
+        let sentences = [
+            "Он смотрел на город и думал о правилах этой игры.",
+            "Каждый выбор меняет траекторию человека навсегда.",
+            "Терпение оказалось сильнее любого таланта.",
+            "Он понял, что настоящий соперник живёт внутри."
+        ]
+        var t = 30.0
+        for zone in 0..<58 {
+            let isSparseTail = zone >= 40
+            if isSparseTail {
+                // Хвост: одиночные короткие реплики между экшн-сценами
+                segments.append(TranscriptSegment(start: t, end: t + 4.0, text: sentences[zone % sentences.count], words: []))
+            } else {
+                // Плотная зона: связка 3 реплик, пауза 8с внутри сцены, связка 2 реплик
+                var pos = t
+                for j in 0..<3 {
+                    segments.append(TranscriptSegment(start: pos, end: pos + 4.0, text: sentences[(zone + j) % sentences.count], words: []))
+                    pos += 5.2
+                }
+                pos += 8.0
+                for j in 0..<2 {
+                    segments.append(TranscriptSegment(start: pos, end: pos + 4.0, text: sentences[(zone + j + 1) % sentences.count], words: []))
+                    pos += 5.2
+                }
+            }
+            t += isSparseTail ? 150.0 : 160.0
+        }
+        let finaleStart = t + 60.0
+        for (index, text) in [
+            "Он заставил тебя поверить, что иллюзия сильнее правды.",
+            "Его лучшая разводка заключалась в том, что он заставил тебя поверить,",
+            "что он — это ты."
+        ].enumerated() {
+            let start = finaleStart + Double(index) * 9.2
+            segments.append(TranscriptSegment(start: start, end: start + 8.0, text: text, words: []))
+        }
+        #expect(segments.last!.end > 9000.0) // Fixture sanity: ~2.5 часа хронометража
+
+        let director = LongformNarrativeDirector()
+        let arc = try await director.buildArc(
+            from: Transcript(segments: segments, language: "ru"),
+            concept: makeIllusionConcept(),
+            movieTitle: "Плотный фильм",
+            targetDuration: 780.0
+        )
+
+        #expect(arc.totalDuration >= 480.0)
+        #expect(arc.acts.allSatisfy { !$0.segments.isEmpty })
+        // Мультисценность обязательна: маленькие кластеры можно набрать только цепочками
+        #expect(arc.acts.contains { $0.segments.count > 1 })
+    }
+
     @Test("Long transcript (30+ min of timestamps) builds an arc of at least 8 minutes with multi-scene acts")
     func testLongTranscriptBuildsArcOfAtLeastEightMinutes() async throws {
         var segments = makeLongTranscriptSegments(sceneCount: 13)

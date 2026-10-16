@@ -161,7 +161,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         concept: ThematicConcept,
         actType: LongformActType,
         allowChaining: Bool = true,
-        chainCeiling: Double = .infinity
+        chainCeiling: Double = .infinity,
+        minRangeDuration: Double? = nil
     ) -> [TimeSegment] {
         let candidates = allSegments.filter {
             $0.start >= max(window.lowerBound, minStartTime) && $0.start <= window.upperBound
@@ -192,8 +193,10 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             var calmIntroBonus = 0.0
             var panicPenalty = 0.0
 
-            // Повышенный порог склейки: естественные паузы диалога не должны фрагментировать сцену
-            let maxSceneGap: Double = (actType == .hook) ? 5.0 : 6.5
+            // Повышенный порог склейки: естественные паузы диалога не должны фрагментировать сцену.
+            // В реальных фильмах медианная пауза между репликами одной сцены 7-10с (герой молчит,
+            // кадр продолжается) — клип это непрерывный футаж, пауза внутри него не является склейкой
+            let maxSceneGap: Double = (actType == .hook) ? 8.0 : 10.0
 
             while j < candidates.count && currDur < targetDuration {
                 let seg = candidates[j]
@@ -350,12 +353,13 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                 continue
             }
 
+            let relaxedMinDuration = minRangeDuration ?? min(20.0, targetDuration * 0.40)
             let minAllowedDur: Double
             if actType == .catharsis {
                 // Если фраза несет высший катарсис, допускаем лаконичный афоризм от 5.0с
-                minAllowedDur = thoughtEval.isCompleteThought ? 5.0 : min(20.0, targetDuration * 0.40)
+                minAllowedDur = thoughtEval.isCompleteThought ? 5.0 : relaxedMinDuration
             } else {
-                minAllowedDur = min(20.0, targetDuration * 0.40)
+                minAllowedDur = relaxedMinDuration
             }
             guard currDur >= minAllowedDur else { continue }
 
@@ -445,31 +449,34 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         var resultSegments = [refined]
 
         // Мульти-сценный монтаж для всех актов («нарезка из нескольких сцен, соединённая фейдами»):
-        // пока суммарный хронометраж акта меньше ~85% бюджета, дополняем его лучшими свободными сценами
-        // из того же окна сюжета — максимум 3 дополнительные сцены (до 4 сегментов на акт).
-        // Минимальная дистанция 45 секунд исключает взятие реплик из той же самой сцены фильма,
-        // а usedRanges + overlapsAny (буфер 25с) исключают дубли и наложения между актами.
+        // пока суммарный хронометраж акта меньше ~95% бюджета, дополняем его лучшими свободными сценами
+        // — максимум 6 дополнительных сцен. Минимальная дистанция 45 секунд исключает взятие реплик
+        // из той же самой сцены фильма, а usedRanges + overlapsAny (буфер 25с) исключают дубли
+        // и наложения между актами.
         // Акт 1: дополнительные сцены идут ПОСЛЕ спокойного пролога; Акт 4: строго ДО финала,
         // чтобы последний сегмент всегда оставался завершенной мыслью (путь ThoughtCompletionScorer).
         if allowChaining {
             let chainSpacing: Double = 45.0
-            let maxAdditionalScenes = 3
+            let maxAdditionalScenes = 6
+            let minChainSceneDuration = 12.0
             var extendedUsed = usedRanges
             extendedUsed.append(refined)
 
             for _ in 0..<maxAdditionalScenes {
                 let currentTotal = resultSegments.reduce(0.0) { $0 + $1.duration }
-                guard currentTotal < (targetDuration * 0.85) else { break }
+                guard currentTotal < (targetDuration * 0.95) else { break }
 
-                let remainingBudget = max(targetDuration - currentTotal, 18.0)
+                let remainingBudget = max(targetDuration - currentTotal, minChainSceneDuration)
                 let chainMinStartTime: Double
-                let chainWindow: ClosedRange<Double>
+                let chainLower: Double
+                var chainUpper: Double
                 if isAct4 {
                     // Сцены-предвестники перед финалом: кандидат обязан начаться не позже начала финала,
                     // от наложения на финал защищает overlapsAny (буфер 25с) внутри рекурсивного отбора
                     let currentFirstStart = resultSegments.map(\.start).min() ?? refined.start
                     chainMinStartTime = window.lowerBound
-                    chainWindow = window.lowerBound ... max(window.lowerBound, min(window.upperBound, currentFirstStart))
+                    chainLower = window.lowerBound
+                    chainUpper = max(window.lowerBound, min(window.upperBound, currentFirstStart))
                 } else {
                     let currentLastEnd = resultSegments.map(\.end).max() ?? refined.end
                     chainMinStartTime = currentLastEnd + chainSpacing
@@ -477,32 +484,46 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                     // сцена может начинаться за пределами исходного окна акта (не дальше бюджета акта
                     // вперёд). Хронологию актов обеспечивают динамические окна последующих актов,
                     // а от наложений — usedRanges с буфером 25с.
-                    let chainHorizon = currentLastEnd + max(3.0 * chainSpacing, targetDuration)
-                    // Хвост фильма (два бюджета катарсиса) забронирован под Акт 4: финал и сцены-
-                    // предвестники. Без брони акты 1–3 съедают концовку, и Акт 4 остаётся без финала.
-                    chainWindow = window.lowerBound ... min(
-                        max(window.upperBound, chainHorizon),
+                    chainLower = window.lowerBound
+                    chainUpper = min(
+                        max(window.upperBound, currentLastEnd + max(3.0 * chainSpacing, targetDuration)),
                         max(window.lowerBound, chainCeiling)
                     )
                 }
 
-                let chainCandidates = allSegments.filter {
-                    $0.start >= max(chainWindow.lowerBound, chainMinStartTime) && $0.start <= chainWindow.upperBound
+                var chainCandidates = allSegments.filter {
+                    $0.start >= max(chainLower, chainMinStartTime) && $0.start <= chainUpper
+                }
+                // Если рядом с цепочкой связная речь закончилась, а бюджет акта не набран
+                // (разреженный хвост фильма) — расширяем горизонт ещё на 1-2 бюджета акта
+                var horizonRetries = 0
+                while chainCandidates.isEmpty, !isAct4, horizonRetries < 2 {
+                    horizonRetries += 1
+                    let currentLastEnd = resultSegments.map(\.end).max() ?? refined.end
+                    chainUpper = min(
+                        max(window.upperBound, currentLastEnd + max(3.0 * chainSpacing, targetDuration)
+                            + Double(horizonRetries) * targetDuration),
+                        max(window.lowerBound, chainCeiling)
+                    )
+                    chainCandidates = allSegments.filter {
+                        $0.start >= max(chainLower, chainMinStartTime) && $0.start <= chainUpper
+                    }
                 }
                 guard !chainCandidates.isEmpty else { break }
 
                 let additionalSegments = selectCohesiveSegments(
                     from: allSegments,
-                    in: chainWindow,
+                    in: chainLower ... chainUpper,
                     minStartTime: chainMinStartTime,
                     usedRanges: extendedUsed,
                     targetDuration: remainingBudget,
                     concept: concept,
                     actType: actType,
                     allowChaining: false,
-                    chainCeiling: chainCeiling
+                    chainCeiling: chainCeiling,
+                    minRangeDuration: minChainSceneDuration
                 )
-                guard let next = additionalSegments.first, next.duration >= 18.0, !overlapsAny(range: next, in: extendedUsed) else {
+                guard let next = additionalSegments.first, next.duration >= minChainSceneDuration, !overlapsAny(range: next, in: extendedUsed) else {
                     break
                 }
                 if isAct4 {
