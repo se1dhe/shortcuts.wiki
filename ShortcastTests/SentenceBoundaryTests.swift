@@ -259,6 +259,137 @@ struct SentenceBoundaryTests {
         #expect(act4Seg.end >= 6663.2 && act4Seg.end < 6665.0)
     }
 
+    // MARK: - Длинный транскрипт: целевой хронометраж 8-15 минут и мульти-сценный монтаж
+
+    /// Генерирует синтетический длинный транскрипт: спокойные законченные монологи, разбитые
+    /// на отдельные сцены фильма (пауза 1.2с между фразами одной сцены, 120с между сценами).
+    /// sceneCount = 13 покрывает больше 30 минут таймкодов.
+    private func makeLongTranscriptSegments(sceneCount: Int) -> [TranscriptSegment] {
+        let sceneSentences = [
+            "Он смотрел на город и думал о правилах этой игры.",
+            "Каждый выбор меняет траекторию человека навсегда.",
+            "Терпение оказалось сильнее любого таланта.",
+            "Он понял, что настоящий соперник живёт внутри.",
+            "Тишина между словами говорит громче самих слов.",
+            "Победа приходит к тому, кто выдерживает темп."
+        ]
+        var segments: [TranscriptSegment] = []
+        var time = 10.0
+        for _ in 0..<sceneCount {
+            for text in sceneSentences {
+                segments.append(TranscriptSegment(start: time, end: time + 8.0, text: text, words: []))
+                time += 9.2
+            }
+            time += 120.0 // Новая сцена фильма: пауза больше минимальной дистанции склейки (45с)
+        }
+        return segments
+    }
+
+    private func makeIllusionConcept() -> ThematicConcept {
+        ThematicConcept(
+            word: "Иллюзия",
+            tagline: "Почему твой разум обманывает тебя",
+            philosophicalPremise: "Твой главный враг прячется там, где ты меньше всего ждешь",
+            suggestedTitle: "Этот фильм уничтожит твою гордость",
+            accentColorHex: "#DDA0DD"
+        )
+    }
+
+    @Test("Long transcript (30+ min of timestamps) builds an arc of at least 8 minutes with multi-scene acts")
+    func testLongTranscriptBuildsArcOfAtLeastEightMinutes() async throws {
+        var segments = makeLongTranscriptSegments(sceneCount: 13)
+        #expect(segments.last!.end > 1800.0) // Fixture sanity: материал длиннее 30 минут
+
+        // Финальная сцена: завершенный философский катарсис
+        let finaleStart = segments[segments.count - 1].end + 120.0
+        for (index, text) in [
+            "Он заставил тебя поверить, что иллюзия сильнее правды.",
+            "Его лучшая разводка заключалась в том, что он заставил тебя поверить,",
+            "что он — это ты."
+        ].enumerated() {
+            let start = finaleStart + Double(index) * 9.2
+            segments.append(TranscriptSegment(start: start, end: start + 8.0, text: text, words: []))
+        }
+
+        let director = LongformNarrativeDirector()
+        let arc = try await director.buildArc(
+            from: Transcript(segments: segments, language: "ru"),
+            concept: makeIllusionConcept(),
+            movieTitle: "Длинный фильм",
+            targetDuration: 780.0
+        )
+
+        // Главная цель изменения: эссе не может быть короче 8 минут
+        #expect(arc.totalDuration >= 480.0)
+        // Все 4 акта наполнены материалом
+        #expect(arc.acts.allSatisfy { !$0.segments.isEmpty })
+        // Нарезка из нескольких сцен: хотя бы один акт собран из нескольких сегментов
+        #expect(arc.acts.contains { $0.segments.count > 1 })
+    }
+
+    @Test("Act 4 keeps the complete-thought finale last when additional scenes are chained before it")
+    func testAct4FinaleStaysLastCompleteThoughtWithChainedScenes() async throws {
+        var segments = makeLongTranscriptSegments(sceneCount: 13)
+        let finaleStart = segments[segments.count - 1].end + 120.0
+        for (index, text) in [
+            "Он заставил тебя поверить, что иллюзия сильнее правды.",
+            "Его лучшая разводка заключалась в том, что он заставил тебя поверить,",
+            "что он — это ты."
+        ].enumerated() {
+            let start = finaleStart + Double(index) * 9.2
+            segments.append(TranscriptSegment(start: start, end: start + 8.0, text: text, words: []))
+        }
+        let finaleSceneEnd = finaleStart + 26.4
+
+        let director = LongformNarrativeDirector()
+        let arc = try await director.buildArc(
+            from: Transcript(segments: segments, language: "ru"),
+            concept: makeIllusionConcept(),
+            movieTitle: "Длинный фильм",
+            targetDuration: 780.0
+        )
+
+        let act4 = arc.acts[3]
+        #expect(act4.type == LongformActType.catharsis)
+        guard let lastSeg = act4.segments.last else {
+            Issue.record("Act 4 has no segments")
+            return
+        }
+        // Дополнительные сцены добавлены ПЕРЕД финалом
+        #expect(act4.segments.count > 1)
+        // Последний сегмент акта 4 — законченная мысль-катарсис, а не предвестник
+        #expect(lastSeg.start >= finaleStart - 2.0)
+        #expect(lastSeg.end >= finaleSceneEnd && lastSeg.end < finaleSceneEnd + 2.0)
+    }
+
+    @Test("Concise 6.6s catharsis finale is still accepted when act 4 chains additional scenes")
+    func testConciseCatharsisFinaleStillAccepted() async throws {
+        var segments = makeLongTranscriptSegments(sceneCount: 13)
+        let finaleStart = segments[segments.count - 1].end + 120.0
+        // Лаконичный финал 6.6с (как в «Револьвере») — короче minSegmentDuration, но выше допуска 5.0с
+        segments.append(TranscriptSegment(start: finaleStart, end: finaleStart + 4.3, text: "Его лучшая разводка заключалась в том, что он заставил тебя поверить,", words: []))
+        segments.append(TranscriptSegment(start: finaleStart + 5.0, end: finaleStart + 6.6, text: "что он — это ты.", words: []))
+
+        let director = LongformNarrativeDirector()
+        let arc = try await director.buildArc(
+            from: Transcript(segments: segments, language: "ru"),
+            concept: makeIllusionConcept(),
+            movieTitle: "Длинный фильм",
+            targetDuration: 780.0
+        )
+
+        let act4 = arc.acts[3]
+        guard let lastSeg = act4.segments.last else {
+            Issue.record("Act 4 has no segments")
+            return
+        }
+        // Краткий афоризм выбран финалом, а не вытеснен более длинными сценами
+        #expect(lastSeg.start >= finaleStart - 2.0)
+        #expect(lastSeg.end >= finaleStart + 6.6 && lastSeg.end < finaleStart + 8.0)
+        // Финал остался лаконичным (6.6с речи + паддинги), несмотря на бюджет досборки в 85%
+        #expect(lastSeg.duration < 12.0)
+    }
+
     @Test("LongformAudioMasteringService safely schedules non-overlapping volume ramps without AVFoundation exception")
     func testLongformAudioMasteringServiceSafeRamps() async throws {
         let composition = AVMutableComposition()

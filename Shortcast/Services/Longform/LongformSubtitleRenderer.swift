@@ -620,10 +620,11 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         let W = renderSize.width
         let t = max(totalDuration, 5.0)
 
-        // Строго по центру, под стеком субтитров (зазор 14px от нижней кромки сабов, не выше верхнего края кадра)
-        let markS: CGFloat = 32.0
+        // 3x размер марки (96pt), центр по X; высота над нижней кромкой кадра = 50% от прежнего
+        // зазора под сабами (subtitleBottomY - 14 - markS), но не ниже нуля кадра
+        let markS: CGFloat = 96.0
         let markX = (W - markS) / 2.0
-        let markY = max(0.0, subtitleBottomY - 14.0 - markS)
+        let markY = max(0.0, (subtitleBottomY - 14.0 - markS) * 0.5)
 
         let markLayer = CALayer()
         markLayer.frame = CGRect(x: markX, y: markY, width: markS, height: markS)
@@ -665,10 +666,10 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
                 }
             }
         } else {
-            // Текстовый фолбэк: прежняя метка «TELONYX» Russo One 14 (центр, под сабами)
-            let markW: CGFloat = 160.0
-            let markH: CGFloat = 34.0
-            markLayer.frame = CGRect(x: (W - markW) / 2.0, y: max(0.0, subtitleBottomY - 14.0 - markH), width: markW, height: markH)
+            // Текстовый фолбэк: метка «TELONYX» Russo One 42 (3x, центр по X, та же формула высоты — 50%)
+            let markW: CGFloat = 480.0
+            let markH: CGFloat = 102.0
+            markLayer.frame = CGRect(x: (W - markW) / 2.0, y: max(0.0, (subtitleBottomY - 14.0 - markH) * 0.5), width: markW, height: markH)
 
             let colorSpace = CGColorSpaceCreateDeviceRGB()
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
@@ -692,10 +693,10 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
                 shadow.shadowOffset = NSSize(width: 0, height: -1.0)
 
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: SubtitleRenderer.resolveFont(name: "RussoOne-Regular", size: 14.0, fallback: .bold),
+                    .font: SubtitleRenderer.resolveFont(name: "RussoOne-Regular", size: 42.0, fallback: .bold),
                     .foregroundColor: NSColor(calibratedWhite: 1.0, alpha: 0.95),
                     .shadow: shadow,
-                    .kern: 3.0
+                    .kern: 9.0
                 ]
                 let str = NSAttributedString(string: "TELONYX", attributes: attrs)
                 let sSize = str.size()

@@ -51,7 +51,7 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
                 from: transcript,
                 concept: concept,
                 movieTitle: movieTitle,
-                targetDuration: 520.0,
+                targetDuration: 780.0,
                 llmActs: llmActs
             )
         }

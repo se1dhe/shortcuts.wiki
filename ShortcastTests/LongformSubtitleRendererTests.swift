@@ -112,10 +112,19 @@ struct LongformSubtitleRendererTests {
         // 1. Метка строго по горизонтальному центру кадра
         #expect(abs(markLayer.frame.midX - renderSize.width / 2.0) < 0.5)
 
-        // 2. Метка под стеком сабов: maxSubH >= 36 -> maxY = conceptY - 18 - maxSubH - 14 <= conceptY - 68 (допуск 1pt)
-        #expect(markLayer.frame.maxY <= conceptY - 67.0)
+        // 2. Метка 3x размера: ровно 96x96pt (путь логотипа TelonyxLogo, не текстовый фолбэк)
+        #expect(markLayer.frame.width == 96.0)
+        #expect(markLayer.frame.height == 96.0)
 
-        // 3. Метка не уходит выше верхнего края кадра
+        // 3. Новая формула высоты: markY = max(0, (subtitleBottomY - 14 - 96) * 0.5),
+        //    где subtitleBottomY = conceptY - 18 - maxSubH, maxSubH >= 36.
+        //    Арифметика верхней границы (maxSubH = 36, клэмп max(0,_) не активен при 1080p):
+        //      subtitleBottomY <= conceptY - 18 - 36 = conceptY - 54
+        //      markY <= (conceptY - 54 - 14 - 96) * 0.5 = (conceptY - 164) * 0.5 = conceptY/2 - 82
+        //      maxY = markY + 96 <= conceptY/2 + 14   (допуск 1pt -> conceptY/2 + 15)
+        #expect(markLayer.frame.maxY <= conceptY / 2.0 + 15.0)
+
+        // 4. Метка не уходит выше верхнего края кадра (minY >= 0 — клэмп в формуле)
         #expect(markLayer.frame.minY >= 0.0)
     }
 

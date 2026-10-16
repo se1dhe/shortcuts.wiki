@@ -662,7 +662,7 @@ struct ThematicConceptSelectionSheet: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "wand.and.stars")
-                        Text("Смонтировать кино-эссе (7–10 мин)")
+                        Text("Смонтировать кино-эссе (8–15 мин)")
                     }
                     .font(.headline)
                     .padding(.horizontal, 16)
