@@ -70,7 +70,7 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         rootLayer.addSublayer(conceptLayer)
 
         // 2. Плавные синхронные субтитры реплик персонажей прямо под концептом
-        let subtitlePhrasesLayer = buildSynchronizedSubtitlesLayer(
+        let (subtitlePhrasesLayer, maxSubH) = buildSynchronizedSubtitlesLayer(
             renderSize: renderSize,
             concept: concept,
             conceptY: conceptY,
@@ -97,9 +97,12 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         rootLayer.addSublayer(introLogoFlashLayer)
 
         // 5. Ненавязчивый постоянный полупрозрачный водяной знак канала TELONYX на всю длину эссе
+        // Размещаем строго по центру под стеком субтитров (зазор 14px от нижней кромки сабов)
+        let subtitleBottomY = conceptY - 18.0 - maxSubH
         let watermarkLayer = buildFullLengthWatermarkLayer(
             renderSize: renderSize,
-            totalDuration: calculatedTotalDuration
+            totalDuration: calculatedTotalDuration,
+            subtitleBottomY: subtitleBottomY
         )
         rootLayer.addSublayer(watermarkLayer)
 
@@ -274,7 +277,7 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         conceptY: CGFloat,
         timedPhrases: [TimedSubtitlePhrase],
         totalDuration: Double
-    ) -> CALayer {
+    ) -> (layer: CALayer, maxPhraseHeight: CGFloat) {
         let container = CALayer()
         container.frame = CGRect(origin: .zero, size: renderSize)
 
@@ -306,6 +309,9 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         let maxTextWidth = min(W * 0.75, 960.0)
         let chunked = chunkTimedPhrases(timedPhrases)
 
+        // Максимальная высота экранной фразы — нижняя кромка стека сабов для водяного знака
+        var maxPhraseHeight: CGFloat = 0
+
         for phrase in chunked {
             let cleanText = phrase.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanText.isEmpty, phrase.end > phrase.start else { continue }
@@ -319,6 +325,7 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
             )
             let subW = min(W * 0.85, max(120.0, ceil(boundingRect.width) + 36.0))
             let subH = max(36.0, ceil(boundingRect.height) + 16.0)
+            maxPhraseHeight = max(maxPhraseHeight, subH)
 
             // Размещаем прямо под концептом (вниз от conceptY с безопасным отступом)
             let subX = (W - subW) / 2.0
@@ -362,7 +369,7 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
             container.addSublayer(phraseLayer)
         }
 
-        return container
+        return (container, maxPhraseHeight)
     }
 
     // MARK: - 3. Вступительный подзаголовок темы (Intro Hook, 0.0с – 4.5с)
@@ -603,20 +610,20 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
 
     private func buildFullLengthWatermarkLayer(
         renderSize: CGSize,
-        totalDuration: Double
+        totalDuration: Double,
+        subtitleBottomY: CGFloat
     ) -> CALayer {
         let container = CALayer()
         container.frame = CGRect(origin: .zero, size: renderSize)
         container.opacity = 0.0
 
         let W = renderSize.width
-        let H = renderSize.height
         let t = max(totalDuration, 5.0)
 
-        // Правый верхний угол (отступ от краев 42px)
+        // Строго по центру, под стеком субтитров (зазор 14px от нижней кромки сабов, не выше верхнего края кадра)
         let markS: CGFloat = 32.0
-        let markX = W - markS - 44.0
-        let markY = H - markS - 38.0
+        let markX = (W - markS) / 2.0
+        let markY = max(0.0, subtitleBottomY - 14.0 - markS)
 
         let markLayer = CALayer()
         markLayer.frame = CGRect(x: markX, y: markY, width: markS, height: markS)
@@ -658,10 +665,10 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
                 }
             }
         } else {
-            // Текстовый фолбэк: прежняя метка «TELONYX» Russo One 14
+            // Текстовый фолбэк: прежняя метка «TELONYX» Russo One 14 (центр, под сабами)
             let markW: CGFloat = 160.0
             let markH: CGFloat = 34.0
-            markLayer.frame = CGRect(x: W - markW - 44.0, y: H - markH - 38.0, width: markW, height: markH)
+            markLayer.frame = CGRect(x: (W - markW) / 2.0, y: max(0.0, subtitleBottomY - 14.0 - markH), width: markW, height: markH)
 
             let colorSpace = CGColorSpaceCreateDeviceRGB()
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
@@ -692,7 +699,7 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
                 ]
                 let str = NSAttributedString(string: "TELONYX", attributes: attrs)
                 let sSize = str.size()
-                str.draw(at: NSPoint(x: markW - sSize.width - 4.0, y: (markH - sSize.height) / 2.0))
+                str.draw(at: NSPoint(x: (markW - sSize.width) / 2.0, y: (markH - sSize.height) / 2.0))
 
                 NSGraphicsContext.restoreGraphicsState()
 

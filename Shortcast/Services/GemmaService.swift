@@ -13,6 +13,7 @@ enum GemmaService {
         styleExamples: String,
         videoTitle: String = "",
         videoDescription: String = "",
+        extraContext: String? = nil,
         onToken: (@Sendable (String) -> Void)? = nil
     ) async throws -> GenerationResult {
 
@@ -24,7 +25,8 @@ enum GemmaService {
         let prompt = PromptBuilder.buildPrompt(
             languageOverride: languageOverride,
             styleExamples: styleExamples,
-            videoTitle: videoTitle, videoDescription: videoDescription)
+            videoTitle: videoTitle, videoDescription: videoDescription,
+            extraContext: extraContext)
 
         let media = Gemma4Engine.MediaInput(videoURL: job.url, audioURL: audioURL)
         let raw = try await engine.describe(media: media, prompt: prompt, onToken: onToken)

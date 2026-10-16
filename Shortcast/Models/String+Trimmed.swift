@@ -14,6 +14,9 @@ extension String {
             #"<[0-9]+(?:\.[0-9]+)?>"#,
             #"\|[0-9]+(?:\.[0-9]+)?\|"#,
             #"\[(?:Music|Applause|Laughter|Silence|Noise|Background noise|inaudible|музыка|аплодисменты|смех|тишина|шум|неразборчиво)\]"#,
+            // Unicode-ноты ♩♪♫♬ (♪♪ и т.п.) — сносим по символу; пустые сегменты дропают коллеры
+            // (в raw-строке бэкслеш литеральный — ICU видит \x{2669}; \u{2669} ICU не поддерживает)
+            #"[\x{2669}-\x{266C}]"#,
             #"(?i)\bendoftext\b"#,
             // Strip HTML/VTT tags like <c>, <i>, <c.colorE5E5E5>, </c>, <v Speaker>
             #"<[^>]+>"#,

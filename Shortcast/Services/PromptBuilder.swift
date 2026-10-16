@@ -28,21 +28,25 @@ enum PromptBuilder {
     }
 
     static func buildPrompt(languageOverride: String, styleExamples: String,
-                            videoTitle: String = "", videoDescription: String = "") -> String {
+                            videoTitle: String = "", videoDescription: String = "",
+                            extraContext: String? = nil) -> String {
         buildPrompt(
             coach: coachDocument(languageOverride: languageOverride),
             languageOverride: languageOverride,
             styleExamples: styleExamples,
-            videoTitle: videoTitle, videoDescription: videoDescription)
+            videoTitle: videoTitle, videoDescription: videoDescription,
+            extraContext: extraContext)
     }
 
     /// Same as `buildPrompt(languageOverride:styleExamples:)` but with the coach
     /// document supplied directly — used by tests / the probe tool.
     static func buildPrompt(coach: String, languageOverride: String, styleExamples: String,
-                            videoTitle: String = "", videoDescription: String = "") -> String {
+                            videoTitle: String = "", videoDescription: String = "",
+                            extraContext: String? = nil) -> String {
         assemble(coach: coach, languageOverride: languageOverride,
                  styleExamples: styleExamples, task: taskAndSchema(for: languageOverride),
-                 videoTitle: videoTitle, videoDescription: videoDescription)
+                 videoTitle: videoTitle, videoDescription: videoDescription,
+                 extraContext: extraContext)
     }
 
     /// Captioning prompt for the text-only Copywriter (Qwen). Same coach, style
@@ -58,7 +62,8 @@ enum PromptBuilder {
 
     private static func assemble(coach: String, languageOverride: String,
                                  styleExamples: String, task: String,
-                                 videoTitle: String = "", videoDescription: String = "") -> String {
+                                 videoTitle: String = "", videoDescription: String = "",
+                                 extraContext: String? = nil) -> String {
         var sections: [String] = [coach]
         let lang = MomentFinderService.resolvedPromptLanguage(languageOverride)
 
@@ -71,6 +76,11 @@ enum PromptBuilder {
 
         if !videoTitle.isEmpty {
             sections.append(lang.videoContextSection(videoTitle, description: videoDescription))
+        }
+
+        // Дополнительный контекст (идея момента / название фильма) — последняя секция перед задачей
+        if let extraContext, !extraContext.trimmed.isEmpty {
+            sections.append(extraContext)
         }
 
         sections.append(task)
@@ -505,6 +515,48 @@ extension MomentFinderService.PromptLanguage {
             var s = "## Контекст відео\n\nНазва: \(title)"
             if !description.isEmpty { s += "\nОпис: \(description)" }
             s += "\nГлядач обрав це відео заради цієї теми. Використовуй цей контекст, щоб писати хуки та підписи, релевантні та конкретні."
+            return s
+        }
+    }
+
+    // MARK: - Moment context (idea + film title)
+
+    /// Секция с идеей момента и названием фильма: кормит копирайтинг виральными
+    /// тайтлами/описаниями под конкретный момент. Пустая строка, если нечего добавлять.
+    func momentContextSection(momentIdea: String?, filmTitle: String?) -> String {
+        let idea = (momentIdea ?? "").trimmed
+        let title = (filmTitle ?? "").trimmed
+        guard !idea.isEmpty || !title.isEmpty else { return "" }
+        switch self {
+        case .en:
+            var s = ""
+            if !idea.isEmpty {
+                s += "## Moment idea\n\(idea)"
+            }
+            if !title.isEmpty {
+                if !s.isEmpty { s += "\n" }
+                s += "## Film\n\"\(title)\" — mention the film naturally when it fits."
+            }
+            return s
+        case .ru:
+            var s = ""
+            if !idea.isEmpty {
+                s += "## Идея момента\n\(idea)"
+            }
+            if !title.isEmpty {
+                if !s.isEmpty { s += "\n" }
+                s += "## Фильм\n«\(title)» — упоминай фильм естественно, если уместно"
+            }
+            return s
+        case .uk:
+            var s = ""
+            if !idea.isEmpty {
+                s += "## Ідея моменту\n\(idea)"
+            }
+            if !title.isEmpty {
+                if !s.isEmpty { s += "\n" }
+                s += "## Фільм\n«\(title)» — згадуй фільм природно, якщо це доречно"
+            }
             return s
         }
     }

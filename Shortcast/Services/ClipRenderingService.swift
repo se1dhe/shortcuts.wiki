@@ -238,6 +238,10 @@ struct ClipRenderingService {
             ? (transcriptLanguage ?? "")
             : settings.languageOverride
         
+        // Идея момента и название фильма — для тайтлов/описаний под идею момента (per-network)
+        let momentIdea = clip.candidate.why
+        let filmTitle = clip.detectedMovieTitle
+
         switch settings.copywriterModel {
         case .gemmaE4B:
             guard let engine = modelManager.engine, let clipJob = clip.clipJob else {
@@ -249,7 +253,9 @@ struct ClipRenderingService {
                 languageOverride: effectiveLanguage,
                 styleExamples: settings.styleExamples,
                 videoTitle: clip.sourceMetadata?.title ?? "",
-                videoDescription: clip.sourceMetadata?.description ?? "")
+                videoDescription: clip.sourceMetadata?.description ?? "",
+                extraContext: MomentFinderService.resolvedPromptLanguage(effectiveLanguage)
+                    .momentContextSection(momentIdea: momentIdea, filmTitle: filmTitle))
         case .gemma12B, .qwen35_9b:
             await modelManager.prepareDirector(profile: settings.copywriterModel.directorProfile)
             return try await modelManager.momentFinder.caption(
@@ -258,7 +264,9 @@ struct ClipRenderingService {
                 languageOverride: effectiveLanguage,
                 styleExamples: settings.styleExamples,
                 videoTitle: clip.sourceMetadata?.title ?? "",
-                videoDescription: clip.sourceMetadata?.description ?? "")
+                videoDescription: clip.sourceMetadata?.description ?? "",
+                momentIdea: momentIdea,
+                filmTitle: filmTitle)
         }
     }
 

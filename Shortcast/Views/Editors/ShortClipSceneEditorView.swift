@@ -17,9 +17,45 @@ struct ShortClipSceneEditorView: View {
     @State private var isRetrimming = false
     @State private var retrimError: String? = nil
     @State private var retrimTask: Task<Void, Never>? = nil
+    // Правки границ сцены в фильме (nil = правки нет, берём clip.candidate).
+    @State private var pendingMovieStart: Double?
+    @State private var pendingMovieEnd: Double?
+    // Длительность исходного фильма (0 = метаданные ещё не загружены/недоступны).
+    @State private var sourceDuration: Double = 0
 
     private var duration: Double {
         clip.clipJob?.durationSeconds ?? max(clip.candidate.duration, 1.0)
+    }
+
+    private var effectivePendingStart: Double {
+        pendingMovieStart ?? clip.candidate.start
+    }
+
+    private var effectivePendingEnd: Double {
+        pendingMovieEnd ?? clip.candidate.end
+    }
+
+    private var hasPendingMovieEdits: Bool {
+        abs(effectivePendingStart - clip.candidate.start) > 0.01
+            || abs(effectivePendingEnd - clip.candidate.end) > 0.01
+    }
+
+    private var pendingDiffDuration: Double {
+        (effectivePendingEnd - effectivePendingStart) - clip.candidate.duration
+    }
+
+    /// Верхняя граница диапазона фильма: фактическая длительность исходника,
+    /// либо оценка «конец сцены + 60 с» до загрузки метаданных (зеркало эссе).
+    private var movieRangeUpperBound: Double {
+        sourceDuration > 0
+            ? sourceDuration
+            : max(effectivePendingEnd + 60.0, clip.candidate.end + 60.0)
+    }
+
+    private var pendingMoviePhrases: [TranscriptSegment] {
+        workspace.storedTranscript?.segments.filter {
+            $0.end > effectivePendingStart && $0.start < effectivePendingEnd
+        } ?? []
     }
 
     private var effectiveEnd: Double {
@@ -47,7 +83,13 @@ struct ShortClipSceneEditorView: View {
         .onDisappear {
             teardownPlayer()
         }
+        .task(id: workspace.job?.url ?? workspace.currentProject?.sourceMovieURL) {
+            await loadSourceDuration()
+        }
         .onChange(of: clip.clipJob?.url) { _, _ in
+            // Исходник клипа перенарезан (тут или извне) — правки границ устарели.
+            pendingMovieStart = nil
+            pendingMovieEnd = nil
             setupPlayer()
         }
     }
@@ -151,6 +193,12 @@ struct ShortClipSceneEditorView: View {
                 Label("Границы сцены в фильме", systemImage: "film.stack")
                     .font(.headline)
 
+                if hasPendingMovieEdits, abs(pendingDiffDuration) > 0.1 {
+                    Text(String(format: "(%@%.1fc)", pendingDiffDuration > 0 ? "+" : "", pendingDiffDuration))
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(pendingDiffDuration >= 0 ? .green : .orange)
+                }
+
                 Spacer()
 
                 if isRetrimming {
@@ -183,9 +231,9 @@ struct ShortClipSceneEditorView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
 
-                    Text(formatTimecode(clip.candidate.start))
+                    Text(formatTimecode(effectivePendingStart))
                         .font(.callout.monospacedDigit().weight(.bold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(pendingMovieStart != nil ? Color.accentColor : Color.primary)
 
                     Spacer()
                 }
@@ -199,6 +247,28 @@ struct ShortClipSceneEditorView: View {
                     stepButton(label: "+5.0с") { nudgeMovieStart(+5.0) }
                 }
                 .disabled(isRetrimming)
+
+                if let firstLine = pendingMoviePhrases.first {
+                    HStack(spacing: 6) {
+                        Image(systemName: "speaker.wave.2")
+                            .font(.caption2)
+                            .foregroundStyle(.yellow)
+                        Text("Первая фраза входа:")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Text("«\(firstLine.text)»")
+                            .font(.caption2.italic())
+                            .lineLimit(1)
+                            .foregroundStyle(.primary)
+                        Text("(\(formatTimecode(firstLine.start)))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Речь в начале сцены отсутствует (пауза/действие)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             // Панель 2: КОНЕЦ СЦЕНЫ В ФИЛЬМЕ (OUT)
@@ -208,9 +278,9 @@ struct ShortClipSceneEditorView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
 
-                    Text(formatTimecode(clip.candidate.end))
+                    Text(formatTimecode(effectivePendingEnd))
                         .font(.callout.monospacedDigit().weight(.bold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(pendingMovieEnd != nil ? Color.accentColor : Color.primary)
 
                     Spacer()
                 }
@@ -224,11 +294,97 @@ struct ShortClipSceneEditorView: View {
                     stepButton(label: "+5.0с") { nudgeMovieEnd(+5.0) }
                 }
                 .disabled(isRetrimming)
+
+                if let lastLine = pendingMoviePhrases.last {
+                    HStack(spacing: 6) {
+                        Image(systemName: "speaker.wave.2")
+                            .font(.caption2)
+                            .foregroundStyle(.yellow)
+                        Text("Финальная фраза выхода:")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Text("«\(lastLine.text)»")
+                            .font(.caption2.italic())
+                            .lineLimit(1)
+                            .foregroundStyle(.primary)
+                        Text("(\(formatTimecode(lastLine.end)))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Речь в конце сцены отсутствует")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            movieRangeSliders
+
+            // Применение/сброс накопленных правок границ — один перерендер на обе границы.
+            if hasPendingMovieEdits {
+                HStack {
+                    Button {
+                        pendingMovieStart = nil
+                        pendingMovieEnd = nil
+                    } label: {
+                        Label("Сбросить", systemImage: "arrow.counterclockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isRetrimming)
+
+                    Spacer()
+
+                    Button {
+                        performMovieRetrim(newStart: effectivePendingStart, newEnd: effectivePendingEnd)
+                    } label: {
+                        Label("Применить", systemImage: "checkmark.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isRetrimming)
+                }
             }
         }
         .padding(14)
         .background(Color.yellow.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.yellow.opacity(0.25), lineWidth: 1))
+    }
+
+    /// Слайдеры In/Out диапазона сцены в фильме (зеркало sceneRangeSliders эссе).
+    private var movieRangeSliders: some View {
+        let minSceneDuration = SourceVideoRetrimmer.minSceneDuration
+        let startUpper = max(0.0, effectivePendingEnd - minSceneDuration)
+        let endLower = effectivePendingStart + minSceneDuration
+        let maxBound = movieRangeUpperBound
+
+        return VStack(spacing: 8) {
+            HStack {
+                Text("In")
+                    .font(.caption2.weight(.bold))
+                    .frame(width: 28, alignment: .leading)
+                Slider(
+                    value: Binding(
+                        get: { effectivePendingStart },
+                        set: { setPendingMovieStart($0) }
+                    ),
+                    in: 0...max(0.01, startUpper)
+                )
+            }
+            HStack {
+                Text("Out")
+                    .font(.caption2.weight(.bold))
+                    .frame(width: 28, alignment: .leading)
+                Slider(
+                    value: Binding(
+                        get: { effectivePendingEnd },
+                        set: { setPendingMovieEnd($0) }
+                    ),
+                    in: endLower...max(endLower + 0.01, maxBound)
+                )
+            }
+        }
+        .disabled(isRetrimming)
     }
 
     // MARK: - Trimmer Card
@@ -440,15 +596,47 @@ struct ShortClipSceneEditorView: View {
 
     // MARK: - Movie Timeline Nudge & Retrim (как в эссе!)
 
+    private func loadSourceDuration() async {
+        guard let url = workspace.job?.url ?? workspace.currentProject?.sourceMovieURL else {
+            sourceDuration = 0
+            return
+        }
+        let asset = AVURLAsset(url: url)
+        guard let seconds = try? await asset.load(.duration).seconds, seconds.isFinite, seconds > 0 else {
+            sourceDuration = 0
+            return
+        }
+        sourceDuration = seconds
+    }
+
+    private func setPendingMovieStart(_ value: Double) {
+        let range = SourceVideoRetrimmer.clampedRange(
+            start: value,
+            end: effectivePendingEnd,
+            sourceDuration: movieRangeUpperBound
+        )
+        pendingMovieStart = range.start
+        pendingMovieEnd = range.end
+    }
+
+    private func setPendingMovieEnd(_ value: Double) {
+        let range = SourceVideoRetrimmer.clampedRange(
+            start: effectivePendingStart,
+            end: value,
+            sourceDuration: movieRangeUpperBound
+        )
+        pendingMovieStart = range.start
+        pendingMovieEnd = range.end
+    }
+
     private func nudgeMovieStart(_ delta: Double) {
-        let newStart = max(0.0, (clip.candidate.start + delta * 10).rounded() / 10)
-        guard newStart < clip.candidate.end - 1.0 else { return }
-        performMovieRetrim(newStart: newStart, newEnd: clip.candidate.end)
+        let newStart = max(0.0, (effectivePendingStart + delta * 10).rounded() / 10)
+        setPendingMovieStart(newStart)
     }
 
     private func nudgeMovieEnd(_ delta: Double) {
-        let newEnd = max(clip.candidate.start + 1.0, (clip.candidate.end + delta * 10).rounded() / 10)
-        performMovieRetrim(newStart: clip.candidate.start, newEnd: newEnd)
+        let newEnd = (effectivePendingEnd + delta * 10).rounded() / 10
+        setPendingMovieEnd(newEnd)
     }
 
     private func performMovieRetrim(newStart: Double, newEnd: Double) {
@@ -464,6 +652,8 @@ struct ShortClipSceneEditorView: View {
                 )
                 await MainActor.run {
                     isRetrimming = false
+                    pendingMovieStart = nil
+                    pendingMovieEnd = nil
                     setupPlayer()
                 }
             } catch {

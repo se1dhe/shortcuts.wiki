@@ -249,4 +249,55 @@ struct CinemaContentGeneratorTests {
         #expect(insta.description.contains("Telegram: @telonyx_club"))
         #expect(insta.hashtags.contains("#telonyx_club"))
     }
+
+    @Test("LLM hook takes precedence over candidate hook in TikTok/Instagram/YouTube templates")
+    func testLLMHookTakesPrecedenceOverCandidateHook() {
+        let context = CinemaContentGenerator.CinemaSceneContext(
+            movieTitle: fightClubMovie.title,
+            year: fightClubMovie.year,
+            genres: fightClubMovie.genres,
+            candidateHook: "Старый хук кандидата",
+            candidateSummary: "Тайлер Дёрден устраивает бойню за гаражами",
+            llmHook: "LLM-хук под идею момента"
+        )
+
+        let content = CinemaContentGenerator.cinemaPlatformContent(context: context)
+
+        // TikTok / Instagram / YouTube берут LLM-хук, старый candidateHook вытеснен
+        let tiktok = content[.tiktok]!
+        #expect(tiktok.hook.contains("LLM-хук под идею момента"))
+        #expect(!tiktok.hook.contains("Старый хук кандидата"))
+
+        let insta = content[.instagram]!
+        #expect(insta.hook.contains("LLM-хук под идею момента"))
+        #expect(!insta.hook.contains("Старый хук кандидата"))
+
+        let youtube = content[.youtube]!
+        #expect(youtube.hook.contains("LLM-хук под идею момента"))
+        #expect(!youtube.hook.contains("Старый хук кандидата"))
+
+        // Telegram-карточка прежняя: «🎬 Title (Year)» — LLM-хук её не меняет
+        let telegram = content[.telegram]!
+        #expect(telegram.hook == "🎬 Бойцовский клуб (1999)")
+    }
+
+    @Test("Caption user prompt carries the moment idea and film title sections (ru)")
+    @MainActor
+    func testCaptionPromptCarriesMomentIdeaAndFilmTitle() {
+        let prompt = MomentFinderService.userPromptForCaption(
+            hook: "Предложенный хук",
+            transcriptSlice: "Транскрипция клипа",
+            language: "ru",
+            momentIdea: "Идея момента из директора",
+            filmTitle: "Бойцовский клуб")
+
+        #expect(prompt.contains("## Идея момента"))
+        #expect(prompt.contains("Идея момента из директора"))
+        #expect(prompt.contains("## Фильм"))
+        #expect(prompt.contains("«Бойцовский клуб»"))
+        #expect(prompt.contains("упоминай фильм естественно"))
+        // Основное тело промпта на месте
+        #expect(prompt.contains("Предложенный хук"))
+        #expect(prompt.contains("Транскрипция клипа"))
+    }
 }

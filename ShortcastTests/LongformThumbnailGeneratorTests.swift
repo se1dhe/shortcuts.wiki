@@ -135,4 +135,47 @@ struct LongformThumbnailGeneratorTests {
         let fileSize = attributes[.size] as? Int64 ?? 0
         #expect(fileSize > 1000)
     }
+
+    /// Синтетический кандидат кадра с минимальным изображением (геометрия не влияет на выбор)
+    private func makeCandidate(time: Double, score: Double) -> ThumbnailCandidateFrame {
+        ThumbnailCandidateFrame(
+            time: time,
+            image: createTestCGImage(width: 8, height: 8),
+            faceBox: nil,
+            score: score,
+            averageLuminance: 0.3
+        )
+    }
+
+    @Test("pickCandidate skips the excluded frame time and takes the next best score")
+    func testPickCandidateSkipsExcludedTime() {
+        let selector = LongformThumbnailCandidateSelector()
+        let candidates = [
+            makeCandidate(time: 100.0, score: 900.0),  // Топ по score, но попадает под исключение
+            makeCandidate(time: 101.5, score: 850.0),  // Ближе 3 секунд к excludedTime — тоже пропускаем
+            makeCandidate(time: 250.0, score: 800.0)   // Первый кадр дальше 3 секунд — его и берём
+        ]
+
+        let picked = selector.pickCandidate(from: candidates, excludedTime: 100.0)
+        #expect(picked?.time == 250.0)
+
+        // Все кандидаты ближе 3 секунд к исключённому тайм-коду → фолбэк на топ без фильтра
+        let allExcluded = Array(candidates.prefix(2))
+        let fallback = selector.pickCandidate(from: allExcluded, excludedTime: 100.0)
+        #expect(fallback?.time == 100.0)
+    }
+
+    @Test("pickCandidate without exclusion picks the top score regardless of input order")
+    func testPickCandidateWithoutExclusionPicksTopScore() {
+        let selector = LongformThumbnailCandidateSelector()
+        let candidates = [
+            makeCandidate(time: 30.0, score: 500.0),
+            makeCandidate(time: 10.0, score: 900.0),
+            makeCandidate(time: 20.0, score: 700.0)
+        ]
+
+        let picked = selector.pickCandidate(from: candidates, excludedTime: nil)
+        #expect(picked?.time == 10.0)
+        #expect(picked?.score == 900.0)
+    }
 }

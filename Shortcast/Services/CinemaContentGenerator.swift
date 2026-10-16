@@ -58,6 +58,7 @@ enum CinemaContentGenerator {
         candidateHook: String? = nil,
         candidateSummary: String? = nil,
         transcriptSlice: String? = nil,
+        llmHooks: [SocialPlatform: String]? = nil,
         sceneDescriptionProvider: (() async -> String?)? = nil,
         fallbackMovieProvider: (() async -> TMDBMovie?)? = nil
     ) async -> (movie: TMDBMovie?, candidates: [TMDBMovie], query: MovieSearchQuery, content: [SocialPlatform: GeneratedContent], error: String?) {
@@ -103,7 +104,8 @@ enum CinemaContentGenerator {
                 sceneDescription: sceneDescription,
                 candidateHook: candidateHook,
                 candidateSummary: candidateSummary,
-                transcriptSlice: transcriptSlice)
+                transcriptSlice: transcriptSlice,
+                llmHooks: llmHooks)
         } else {
             resolvedQuery = query
             content = cinemaPlatformContent(
@@ -114,7 +116,8 @@ enum CinemaContentGenerator {
                 sceneDescription: sceneDescription,
                 candidateHook: candidateHook,
                 candidateSummary: candidateSummary,
-                transcriptSlice: transcriptSlice)
+                transcriptSlice: transcriptSlice,
+                llmHooks: llmHooks)
             if !tmdbAPIKey.trimmed.isEmpty {
                 error = String(localized: "TMDB did not find this movie. Generated from entered title and year.")
             }
@@ -414,6 +417,8 @@ enum CinemaContentGenerator {
         var descriptionMode: DescriptionMode = .scene
         var textAd: Bool = false
         var sourceText: String = ""
+        /// LLM-written hook (per-network) — имеет приоритет над `candidateHook` в шаблонах.
+        var llmHook: String? = nil
     }
 
     /// Contract for platform-specific copywriting (Open/Closed & Liskov Substitution).
@@ -434,7 +439,7 @@ enum CinemaContentGenerator {
         }
 
         private func buildHook(context: CinemaSceneContext) -> String {
-            if let hook = context.candidateHook?.trimmed, !hook.isEmpty {
+            if let hook = (context.llmHook ?? context.candidateHook)?.trimmed, !hook.isEmpty {
                 return hook.hasTerminalEmoji ? hook : "\(hook) 😳"
             }
             return CinemaContentGenerator.dynamicGenreHook(genres: context.genres, defaultEmoji: "😳")
@@ -493,7 +498,7 @@ enum CinemaContentGenerator {
         }
 
         private func buildHook(context: CinemaSceneContext) -> String {
-            if let hook = context.candidateHook?.trimmed, !hook.isEmpty {
+            if let hook = (context.llmHook ?? context.candidateHook)?.trimmed, !hook.isEmpty {
                 return hook.hasTerminalEmoji ? hook : "🎬 \(hook) 🍿"
             }
             let lower = context.genres.map { $0.lowercased() }
@@ -547,7 +552,7 @@ enum CinemaContentGenerator {
 
         private func buildHook(context: CinemaSceneContext) -> String {
             let baseHook: String
-            if let hook = context.candidateHook?.trimmed, !hook.isEmpty {
+            if let hook = (context.llmHook ?? context.candidateHook)?.trimmed, !hook.isEmpty {
                 baseHook = hook
             } else {
                 baseHook = CinemaContentGenerator.dynamicGenreHook(genres: context.genres, defaultEmoji: "😳")
@@ -686,7 +691,8 @@ enum CinemaContentGenerator {
     // MARK: - Content Dispatcher (OCP / DIP)
 
     static func cinemaPlatformContent(
-        context: CinemaSceneContext
+        context: CinemaSceneContext,
+        llmHooks: [SocialPlatform: String]? = nil
     ) -> [SocialPlatform: GeneratedContent] {
         let copywriters: [CinemaPlatformCopywriter] = [
             TikTokCinemaCopywriter(),
@@ -696,7 +702,13 @@ enum CinemaContentGenerator {
         ]
         var result: [SocialPlatform: GeneratedContent] = [:]
         for copywriter in copywriters {
-            result[copywriter.platform] = copywriter.generate(context: context)
+            // Per-network LLM-хук подставляем в контекст конкретного копирайтера
+            // (Telegram-карточка «🎬 Title (Year)» его не читает — остаётся прежней)
+            var platformContext = context
+            if let hook = llmHooks?[copywriter.platform]?.trimmed, !hook.isEmpty {
+                platformContext.llmHook = hook
+            }
+            result[copywriter.platform] = copywriter.generate(context: platformContext)
         }
         return result
     }
@@ -708,7 +720,8 @@ enum CinemaContentGenerator {
         sceneDescription: String?,
         candidateHook: String? = nil,
         candidateSummary: String? = nil,
-        transcriptSlice: String? = nil
+        transcriptSlice: String? = nil,
+        llmHooks: [SocialPlatform: String]? = nil
     ) -> [SocialPlatform: GeneratedContent] {
         let context = CinemaSceneContext(
             movieTitle: movie.title,
@@ -725,7 +738,7 @@ enum CinemaContentGenerator {
             textAd: textAd,
             sourceText: ""
         )
-        return cinemaPlatformContent(context: context)
+        return cinemaPlatformContent(context: context, llmHooks: llmHooks)
     }
 
     static func cinemaPlatformContent(
@@ -736,7 +749,8 @@ enum CinemaContentGenerator {
         sceneDescription: String?,
         candidateHook: String? = nil,
         candidateSummary: String? = nil,
-        transcriptSlice: String? = nil
+        transcriptSlice: String? = nil,
+        llmHooks: [SocialPlatform: String]? = nil
     ) -> [SocialPlatform: GeneratedContent] {
         let context = CinemaSceneContext(
             movieTitle: query.title,
@@ -753,7 +767,7 @@ enum CinemaContentGenerator {
             textAd: textAd,
             sourceText: sourceText
         )
-        return cinemaPlatformContent(context: context)
+        return cinemaPlatformContent(context: context, llmHooks: llmHooks)
     }
 
     static func resolvedSceneSummary(context: CinemaSceneContext) -> String {

@@ -310,4 +310,71 @@ struct LongformMetadataGeneratorTests {
         #expect(metadata.title == "CUSTOM TITLE FOR: Бойцовский клуб")
         #expect(metadata.description.contains("Бойцовский клуб"))
     }
+
+    @Test("Pipe-format hook with mandatory film name passes through unchanged")
+    func testHookPipeFormatWithFilmNamePassesThrough() {
+        let pipeConcept = ThematicConcept(
+            word: "Бунт",
+            tagline: "Вещи, которыми ты владеешь, в конце концов начинают владеть тобой.",
+            philosophicalPremise: "Отказ от иллюзорного комфорта ради пробуждения.",
+            suggestedTitle: "Хук-интрига | «Бойцовский клуб»",
+            accentColorHex: "#E50914",
+            isPrimaryChoice: true
+        )
+
+        let metadata = LongformMetadataGenerator.generate(
+            movieTitle: "Бойцовский клуб",
+            concept: pipeConcept,
+            arc: fightClubArc
+        )
+
+        // Тайтл строго в формате «Хук | «Фильм»» — обе части на месте, лимит не нарушен
+        #expect(metadata.title.contains("Хук-интрига"))
+        #expect(metadata.title.contains("«Бойцовский клуб»"))
+        #expect(metadata.title.count <= 100)
+    }
+
+    @Test("Title composites respect the 100 character cap: 96-100 chars pass whole, longer shrink")
+    func testTitleCapsAt100Characters() {
+        // Суффиксы композита: « | Контроль («Бойцовский клуб»)» = 31, « | «Бойцовский клуб»» = 20, « | Контроль» = 11
+
+        // 69 + 31 = 100: полный композит проходит целиком
+        let exactHook = String(repeating: "а", count: 69)
+        let exactConcept = ThematicConcept(
+            word: "Контроль",
+            tagline: "Ты не управляешь тем, что создал — оно управляет тобой.",
+            philosophicalPremise: "Иллюзия контроля.",
+            suggestedTitle: exactHook,
+            accentColorHex: "#F5D020",
+            isPrimaryChoice: true
+        )
+        let exactMetadata = LongformMetadataGenerator.generate(
+            movieTitle: "Бойцовский клуб",
+            concept: exactConcept,
+            arc: fightClubArc
+        )
+        #expect(exactMetadata.title.count == 100)
+        #expect(exactMetadata.title.contains(exactHook))
+        #expect(exactMetadata.title.contains("«Бойцовский клуб»"))
+
+        // 85 + 31 = 116 > 100: ужимаем до варианта «хук | слово» (85 + 11 = 96)
+        let longHook = String(repeating: "а", count: 85)
+        let longConcept = ThematicConcept(
+            word: "Контроль",
+            tagline: "Ты не управляешь тем, что создал — оно управляет тобой.",
+            philosophicalPremise: "Иллюзия контроля.",
+            suggestedTitle: longHook,
+            accentColorHex: "#F5D020",
+            isPrimaryChoice: true
+        )
+        let longMetadata = LongformMetadataGenerator.generate(
+            movieTitle: "Бойцовский клуб",
+            concept: longConcept,
+            arc: fightClubArc
+        )
+        #expect(longMetadata.title.count <= 100)
+        #expect(longMetadata.title.count == 96)
+        #expect(longMetadata.title.contains(longHook))
+        #expect(!longMetadata.title.contains("Бойцовский клуб"))
+    }
 }

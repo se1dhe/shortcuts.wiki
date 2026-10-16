@@ -239,13 +239,18 @@ final class MomentFinderService {
     /// Captions one clip from its transcript slice (the text-only Copywriter
     /// path). Reuses the social-content-coach prompt and the standard variant
     /// parser, so it returns the same `GenerationResult` shape as Gemma.
+    /// - Parameters:
+    ///   - momentIdea: the Director's "why" for the moment — feeds viral, moment-aware copy.
+    ///   - filmTitle: detected movie title — the copywriter mentions it naturally when it fits.
     func caption(
         transcriptSlice: String,
         hook: String,
         languageOverride: String,
         styleExamples: String,
         videoTitle: String = "",
-        videoDescription: String = ""
+        videoDescription: String = "",
+        momentIdea: String? = nil,
+        filmTitle: String? = nil
     ) async throws -> GenerationResult {
         guard let container else { throw MomentFinderError.notReady }
 
@@ -269,7 +274,8 @@ final class MomentFinderService {
             additionalContext: ["enable_thinking": false])
 
         let user = Self.userPromptForCaption(hook: hook, transcriptSlice: transcriptSlice, language: languageOverride,
-                                              videoTitle: videoTitle, videoDescription: videoDescription)
+                                              videoTitle: videoTitle, videoDescription: videoDescription,
+                                              momentIdea: momentIdea, filmTitle: filmTitle)
         var raw = ""
         for try await chunk in session.streamResponse(to: user) {
             raw += chunk
@@ -736,9 +742,11 @@ final class MomentFinderService {
     }
 
         static func userPromptForCaption(hook: String, transcriptSlice: String, language: String?,
-                                          videoTitle: String = "", videoDescription: String = "") -> String {
+                                          videoTitle: String = "", videoDescription: String = "",
+                                          momentIdea: String? = nil, filmTitle: String? = nil) -> String {
             resolvedPromptLanguage(language).captionUserPrompt(hook, transcriptSlice,
-                                                               videoTitle: videoTitle, videoDescription: videoDescription)
+                                                               videoTitle: videoTitle, videoDescription: videoDescription,
+                                                               momentIdea: momentIdea, filmTitle: filmTitle)
         }
 
     /// All AI prompt strings for a single prompt language.
@@ -756,10 +764,16 @@ final class MomentFinderService {
         // MARK: Caption user prompt
 
         func captionUserPrompt(_ hook: String, _ transcriptSlice: String,
-                                videoTitle: String = "", videoDescription: String = "") -> String {
+                                videoTitle: String = "", videoDescription: String = "",
+                                momentIdea: String? = nil, filmTitle: String? = nil) -> String {
             var ctx = ""
             if !videoTitle.isEmpty {
                 ctx = videoContextSection(videoTitle, description: videoDescription) + "\n\n---\n\n"
+            }
+            // Идея момента и название фильма — для тайтлов/описаний под конкретный момент
+            let moment = momentContextSection(momentIdea: momentIdea, filmTitle: filmTitle)
+            if !moment.isEmpty {
+                ctx += moment + "\n\n---\n\n"
             }
             switch self {
             case .en:

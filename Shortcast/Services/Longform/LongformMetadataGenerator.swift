@@ -85,7 +85,7 @@ struct DefaultLongformTitleGenerator: LongformTitleGenerating {
         if cleanHook.contains("|") {
             if isKnownMovie && !cleanHook.localizedCaseInsensitiveContains(movieTitle) {
                 let candidate = "\(cleanHook) («\(movieTitle)»)"
-                if candidate.count <= 95 {
+                if candidate.count <= 100 {
                     return candidate
                 }
             }
@@ -97,25 +97,25 @@ struct DefaultLongformTitleGenerator: LongformTitleGenerating {
             if isKnownMovie {
                 if cleanHook.localizedCaseInsensitiveContains(movieTitle) {
                     let withWord = "\(cleanHook) | \(word)"
-                    return withWord.count <= 95 ? withWord : cleanHook
+                    return withWord.count <= 100 ? withWord : cleanHook
                 } else {
                     let withBoth = "\(cleanHook) | \(word) («\(movieTitle)»)"
-                    if withBoth.count <= 95 {
+                    if withBoth.count <= 100 {
                         return withBoth
                     }
                     let withMovie = "\(cleanHook) | «\(movieTitle)»"
-                    if withMovie.count <= 95 {
+                    if withMovie.count <= 100 {
                         return withMovie
                     }
                     let withWord = "\(cleanHook) | \(word)"
-                    if withWord.count <= 95 {
+                    if withWord.count <= 100 {
                         return withWord
                     }
                     return cleanHook
                 }
             } else {
                 let withWord = "\(cleanHook) | \(word)"
-                return withWord.count <= 95 ? withWord : cleanHook
+                return withWord.count <= 100 ? withWord : cleanHook
             }
         }
 

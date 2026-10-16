@@ -7,19 +7,23 @@ struct LongformBuildResult: Sendable, Codable {
     let metadata: LongformYouTubeMetadata
     let duration: Double
     let thumbnailURL: URL?
+    /// Тайм-код кадра, из которого собрана обложка (для перегенерации с исключением этого кадра)
+    let thumbnailFrameTime: Double?
 
     init(
         outputURL: URL,
         arc: LongformNarrativeArc,
         metadata: LongformYouTubeMetadata,
         duration: Double,
-        thumbnailURL: URL? = nil
+        thumbnailURL: URL? = nil,
+        thumbnailFrameTime: Double? = nil
     ) {
         self.outputURL = outputURL
         self.arc = arc
         self.metadata = metadata
         self.duration = duration
         self.thumbnailURL = thumbnailURL
+        self.thumbnailFrameTime = thumbnailFrameTime
     }
 }
 

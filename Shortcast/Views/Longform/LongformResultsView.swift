@@ -202,6 +202,31 @@ struct LongformResultsView: View {
 
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
+                        // Ошибки пайплайна (например, неудачная перегенерация обложки) —
+                        // иначе на этом экране они не видны вообще
+                        if let error = workspace.errorMessage {
+                            HStack(alignment: .top, spacing: 6) {
+                                Label(error, systemImage: "exclamationmark.triangle")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: .infinity)
+                                    .textSelection(.enabled)
+
+                                Button {
+                                    workspace.errorMessage = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.orange.opacity(0.8))
+                                .help("Закрыть")
+                            }
+                            .padding(8)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+                        }
+
                         // 0. Кинематографическая обложка (YouTube Thumbnail 1920x1080 в стиле @prrodan)
                         if let thumbURL = result.thumbnailURL, let nsImage = NSImage(contentsOf: thumbURL) {
                             thumbnailCard(image: nsImage, fileURL: thumbURL)
@@ -536,13 +561,10 @@ struct LongformResultsView: View {
     }
 
     private func exportFile() {
-        _ = try? MovieExportManager.autoExportEssay(
-            renderedURL: result.outputURL,
-            movieTitle: result.arc.movieTitle,
-            conceptWord: result.arc.concept.word,
-            settings: settings,
-            revealInFinder: true
-        )
+        // Видео уже лежит на финальном пути (Exports/<Фильм>/<Фильм> — <Концепт>.mp4) —
+        // копировать его же в ту же папку НЕЛЬЗЯ: removeItem перед копированием удалил бы
+        // исходник. Просто показываем готовый файл в Finder.
+        NSWorkspace.shared.activateFileViewerSelecting([result.outputURL])
         if let thumbURL = result.thumbnailURL, let data = try? Data(contentsOf: thumbURL) {
             _ = try? MovieExportManager.autoExportCover(
                 imageData: data,

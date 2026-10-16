@@ -1607,6 +1607,8 @@ final class WorkspaceModel {
             candidateHook: clip.candidate.hook,
             candidateSummary: clip.candidate.why,
             transcriptSlice: clip.transcriptSlice,
+            // LLM-хуки из вариантов клипа (per-network) — шаблоны берут их в приоритете над candidateHook
+            llmHooks: Dictionary(uniqueKeysWithValues: clip.variants.map { ($0.platform, $0.hook) }.filter { !$0.1.trimmed.isEmpty }),
             sceneDescriptionProvider: nil,
             fallbackMovieProvider: {
                 await modelManager.prepareDirectorIfNeeded()
@@ -1910,7 +1912,9 @@ final class WorkspaceModel {
     }
 
     /// Заново создаёт кинематографическую обложку YouTube для готового эссе по тем же
-    /// актам и концепту; прежний файл обложки перезаписывается, проект сохраняется.
+    /// актам и концепту. Файл всегда создаётся новый (UUID), а прошлый кадр обложки
+    /// исключается из выборки — каждая перегенерация реально меняет картинку.
+    /// Прежний файл обложки удаляется после успеха, проект сохраняется.
     func regenerateEssayThumbnail() async {
         guard !isRegeneratingEssayThumbnail else { return }
         guard let result = longformResult ?? currentProject?.longformResult else { return }
@@ -1919,7 +1923,8 @@ final class WorkspaceModel {
             return
         }
         let concept = currentProject?.selectedConcept ?? result.arc.concept
-        let outputURL = result.thumbnailURL ?? result.outputURL
+        // Всегда НОВЫЙ UUID-файл — никогда не перезаписываем старую обложку по тому же URL
+        let outputURL = result.outputURL
             .deletingLastPathComponent()
             .appendingPathComponent("thumbnail_\(concept.word.lowercased())_\(UUID().uuidString.prefix(6)).jpg")
 
@@ -1927,22 +1932,31 @@ final class WorkspaceModel {
         defer { isRegeneratingEssayThumbnail = false }
         do {
             let generator = LongformThumbnailGenerator()
-            let thumbnailURL = try await generator.generateThumbnail(
+            let thumbnail = try await generator.generateThumbnail(
                 sourceAsset: AVURLAsset(url: sourceURL),
                 segments: result.arc.segments,
                 concept: concept,
                 movieTitle: result.arc.movieTitle,
-                outputURL: outputURL)
+                outputURL: outputURL,
+                excludedTime: result.thumbnailFrameTime)
             let updated = LongformBuildResult(
                 outputURL: result.outputURL,
                 arc: result.arc,
                 metadata: result.metadata,
                 duration: result.duration,
-                thumbnailURL: thumbnailURL)
+                thumbnailURL: thumbnail.url,
+                thumbnailFrameTime: thumbnail.frameTime)
             longformResult = updated
             currentProject?.longformResult = updated
             if let project = currentProject {
                 try? await filmProjectService.saveProject(project)
+            }
+            // Удаляем прежний файл только после успешной генерации и только если это
+            // файл обложки нашего пайплайна (никогда не трогаем чужие/переименованные файлы)
+            if let oldURL = result.thumbnailURL,
+               oldURL != thumbnail.url,
+               oldURL.lastPathComponent.hasPrefix("thumbnail_") {
+                try? FileManager.default.removeItem(at: oldURL)
             }
         } catch {
             errorMessage = "Не удалось перегенерировать обложку эссе: \(error.localizedDescription)"

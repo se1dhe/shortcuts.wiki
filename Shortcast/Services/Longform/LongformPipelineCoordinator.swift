@@ -390,18 +390,24 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
             in: outputParentLayer
         )
 
-        // 5. Экспорт в файл (строго в папку Exports рабочего каталога проекта)
+        // 5. Экспорт в файл (строго в папку Exports/<Название фильма>/ рабочего каталога проекта —
+        //    тот же корень, что и у шортсов в MovieExportManager)
         progressHandler?(0.85, "Экспорт видео в 1080p...")
         let exportDir: URL
         if let workingDirectory {
-            exportDir = workingDirectory.appendingPathComponent("Exports", isDirectory: true)
+            exportDir = workingDirectory
+                .appendingPathComponent("Exports", isDirectory: true)
+                .appendingPathComponent(MovieExportManager.sanitizeDirectoryName(movieTitle), isDirectory: true)
         } else {
             exportDir = FileManager.default.temporaryDirectory.appendingPathComponent("LongformExports", isDirectory: true)
         }
         try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
 
         let isAntiCopyrightActive = audioSettings.antiCopyrightEnabled && audioSettings.antiCopyrightPreset != .off
-        let cleanOutputURL = exportDir.appendingPathComponent("longform_\(concept.word.lowercased())_\(UUID().uuidString.prefix(6)).mp4")
+        let safeMovieTitle = MovieExportManager.sanitizeDirectoryName(movieTitle)
+        let safeConcept = MovieExportManager.sanitizeDirectoryName(concept.word)
+        let cleanOutputURL = exportDir.appendingPathComponent("\(safeMovieTitle) — \(safeConcept).mp4")
+        try? FileManager.default.removeItem(at: cleanOutputURL)
         let intermediateURL = isAntiCopyrightActive
             ? exportDir.appendingPathComponent("raw_render_\(concept.word.lowercased())_\(UUID().uuidString.prefix(6)).mp4")
             : cleanOutputURL
@@ -436,13 +442,16 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
         // 6. Генерация кинематографической обложки YouTube Thumbnail (1920x1080)
         progressHandler?(0.95, "Создание обложки YouTube 1080p...")
         let thumbOutputURL = exportDir.appendingPathComponent("thumbnail_\(concept.word.lowercased())_\(UUID().uuidString.prefix(6)).jpg")
-        let thumbnailURL = try? await thumbnailGenerator.generateThumbnail(
+        let thumbnail = try? await thumbnailGenerator.generateThumbnail(
             sourceAsset: sourceAsset,
             segments: segments,
             concept: concept,
             movieTitle: movieTitle,
-            outputURL: thumbOutputURL
+            outputURL: thumbOutputURL,
+            excludedTime: nil
         )
+        let thumbnailURL = thumbnail?.url
+        let thumbnailFrameTime = thumbnail?.frameTime
 
         // 7. Формирование вирусных метаданных
         progressHandler?(0.98, "Генерация упаковки YouTube...")
@@ -459,7 +468,8 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
             arc: arc,
             metadata: metadata,
             duration: totalDuration,
-            thumbnailURL: thumbnailURL
+            thumbnailURL: thumbnailURL,
+            thumbnailFrameTime: thumbnailFrameTime
         )
     }
 

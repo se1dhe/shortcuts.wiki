@@ -3,10 +3,10 @@ import AppKit
 
 /// Менеджер структурированного экспорта проектов по папкам фильмов (SOLID: Single Responsibility).
 /// Автоматически организует структуру файлов:
-/// `Export/<Название Фильма>/`:
-/// - `Export/<Название Фильма>/<Фильм> — <Концепт>.mp4` (Видео-эссе)
-/// - `Export/<Название Фильма>/Shorts/` (Нарезанные шортсы)
-/// - `Export/<Название Фильма>/Covers/` (Обложки для эссе и шортсов)
+/// `Exports/<Название Фильма>/`:
+/// - `Exports/<Название Фильма>/<Фильм> — <Концепт>.mp4` (Видео-эссе)
+/// - `Exports/<Название Фильма>/Shorts/` (Нарезанные шортсы)
+/// - `Exports/<Название Фильма>/Covers/` (Обложки для эссе и шортсов)
 @MainActor
 final class MovieExportManager: Sendable {
 
@@ -21,15 +21,15 @@ final class MovieExportManager: Sendable {
         return clean.isEmpty ? "Фильм" : clean
     }
 
-    /// Корневая директория фильма: `Export/<Название Фильма>/`
+    /// Корневая директория фильма: `Exports/<Название Фильма>/`
     static func resolveMovieExportFolder(movieTitle: String, settings: AppSettings) -> URL {
         let baseDir: URL
         if let userDir = settings.workingDirectory {
-            baseDir = userDir.appendingPathComponent("Export", isDirectory: true)
+            baseDir = userDir.appendingPathComponent("Exports", isDirectory: true)
         } else {
             let moviesURL = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Movies", isDirectory: true)
-            baseDir = moviesURL.appendingPathComponent("Shortcast/Export", isDirectory: true)
+            baseDir = moviesURL.appendingPathComponent("Shortcast/Exports", isDirectory: true)
         }
         let safeName = sanitizeDirectoryName(movieTitle)
         let folder = baseDir.appendingPathComponent(safeName, isDirectory: true)
@@ -37,7 +37,7 @@ final class MovieExportManager: Sendable {
         return folder
     }
 
-    /// Папка для шортсов: `Export/<Название Фильма>/Shorts/`
+    /// Папка для шортсов: `Exports/<Название Фильма>/Shorts/`
     static func resolveShortsFolder(movieTitle: String, settings: AppSettings) -> URL {
         let movieFolder = resolveMovieExportFolder(movieTitle: movieTitle, settings: settings)
         let shortsFolder = movieFolder.appendingPathComponent("Shorts", isDirectory: true)
@@ -45,7 +45,7 @@ final class MovieExportManager: Sendable {
         return shortsFolder
     }
 
-    /// Папка для обложек: `Export/<Название Фильма>/Covers/`
+    /// Папка для обложек: `Exports/<Название Фильма>/Covers/`
     static func resolveCoversFolder(movieTitle: String, settings: AppSettings) -> URL {
         let movieFolder = resolveMovieExportFolder(movieTitle: movieTitle, settings: settings)
         let coversFolder = movieFolder.appendingPathComponent("Covers", isDirectory: true)
@@ -53,7 +53,7 @@ final class MovieExportManager: Sendable {
         return coversFolder
     }
 
-    /// Экспорт готового шортса в папку фильма `Export/<Фильм>/Shorts/` без показа диалогового окна.
+    /// Экспорт готового шортса в папку фильма `Exports/<Фильм>/Shorts/` без показа диалогового окна.
     @MainActor
     @discardableResult
     static func autoExportShort(
@@ -105,7 +105,7 @@ final class MovieExportManager: Sendable {
         return destinationURL
     }
 
-    /// Экспорт готового кино-эссе в папку фильма `Export/<Фильм>/` в один клик.
+    /// Экспорт готового кино-эссе в папку фильма `Exports/<Фильм>/` в один клик.
     @MainActor
     @discardableResult
     static func autoExportEssay(
@@ -131,7 +131,7 @@ final class MovieExportManager: Sendable {
         return destinationURL
     }
 
-    /// Сохранение сгенерированной обложки в папку `Export/<Фильм>/Covers/`.
+    /// Сохранение сгенерированной обложки в папку `Exports/<Фильм>/Covers/`.
     @discardableResult
     static func autoExportCover(
         imageData: Data,

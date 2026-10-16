@@ -384,6 +384,7 @@ struct MiniPhone: View {
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
+            let h = geo.size.height
             let radius = w * 0.15
             ZStack {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -396,14 +397,17 @@ struct MiniPhone: View {
 
                     if isPlaying {
                         PhoneVideoPlayer(url: url)
+                            .frame(width: max(w - 6, 0), height: max(h - 6, 0))
                             .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
                             .padding(3)
                     } else if let coverURL {
                         ClipCoverImage(coverURL: coverURL)
+                            .frame(width: max(w - 6, 0), height: max(h - 6, 0))
                             .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
                             .padding(3)
                     } else {
                         VideoThumbnailView(url: url)
+                            .frame(width: max(w - 6, 0), height: max(h - 6, 0))
                             .clipShape(RoundedRectangle(cornerRadius: radius - 3, style: .continuous))
                             .padding(3)
                     }
@@ -602,6 +606,7 @@ struct ClipCoverImage: View {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
             }
         }
@@ -625,6 +630,7 @@ struct VideoThumbnailView: View {
                 Image(nsImage: thumbnail)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
             } else {
                 Color.black

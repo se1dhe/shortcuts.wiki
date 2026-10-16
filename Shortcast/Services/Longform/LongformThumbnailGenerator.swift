@@ -6,13 +6,16 @@ import Vision
 
 /// Протокол генератора обложек YouTube в стиле канала @prrodan и Shortcast Cinema (SOLID: DIP)
 protocol LongformThumbnailGeneratingProtocol: Sendable {
+    /// Генерирует обложку и возвращает URL файла + тайм-код кадра (frameTime),
+    /// чтобы при перегенерации можно было исключить уже использованный кадр.
     func generateThumbnail(
         sourceAsset: AVURLAsset,
         segments: [TimeSegment],
         concept: ThematicConcept,
         movieTitle: String,
-        outputURL: URL
-    ) async throws -> URL
+        outputURL: URL,
+        excludedTime: Double?
+    ) async throws -> (url: URL, frameTime: Double)
 }
 
 /// Модель оцененного кандидата кадра для обложки
@@ -44,12 +47,14 @@ private struct DetectedFace: Sendable {
 /// Сервис умного подбора и скоринга кадров через Apple Vision (SOLID: Single Responsibility)
 final class LongformThumbnailCandidateSelector: Sendable {
 
-    /// Подбирает наиболее выразительный кадр фильма (портретный крупный план героя с высоким контрастом)
+    /// Подбирает наиболее выразительный кадр фильма (портретный крупный план героя с высоким контрастом).
+    /// - Parameter excludedTime: тайм-код уже использованного кадра — победитель не должен быть ближе 3 секунд к нему.
     func selectBestCandidate(
         sourceAsset: AVURLAsset,
         segments: [TimeSegment],
         renderSize: CGSize = CGSize(width: 1920, height: 1080),
-        protagonistPrint: FaceFeaturePrint? = nil
+        protagonistPrint: FaceFeaturePrint? = nil,
+        excludedTime: Double? = nil
     ) async throws -> ThumbnailCandidateFrame {
         let candidateTimes = generateCandidateTimestamps(segments: segments, sourceAsset: sourceAsset)
 
@@ -108,10 +113,9 @@ final class LongformThumbnailCandidateSelector: Sendable {
             )
         }
 
-        // Сортируем по очкам выразительности
-        scoredCandidates.sort(by: { $0.score > $1.score })
-
-        if let best = scoredCandidates.first {
+        // Сортируем по очкам выразительности и выбираем топ
+        // (с исключением уже использованного тайм-кода при перегенерации)
+        if let best = pickCandidate(from: scoredCandidates, excludedTime: excludedTime) {
             return best
         }
 
@@ -125,6 +129,18 @@ final class LongformThumbnailCandidateSelector: Sendable {
             score: 0.0,
             averageLuminance: calculateAverageLuminance(of: fallbackImage)
         )
+    }
+
+    /// Чистый выбор лучшего кандидата из уже оценённых кадров: топ по score, но не ближе
+    /// 3.0 секунд к исключённому тайм-коду (чтобы перегенерация обложки меняла кадр).
+    /// Если все кадры попадают под исключение — фолбэк на топ без фильтра (никогда не фейлит).
+    func pickCandidate(from candidates: [ThumbnailCandidateFrame], excludedTime: Double?) -> ThumbnailCandidateFrame? {
+        let sorted = candidates.sorted(by: { $0.score > $1.score })
+        if let excludedTime,
+           let picked = sorted.first(where: { abs($0.time - excludedTime) > 3.0 }) {
+            return picked
+        }
+        return sorted.first
     }
 
     /// Генерирует 12-16 контрольных точек по всему хронометражу фильма
@@ -747,19 +763,22 @@ final class LongformThumbnailGenerator: LongformThumbnailGeneratingProtocol, Sen
         segments: [TimeSegment],
         concept: ThematicConcept,
         movieTitle: String,
-        outputURL: URL
-    ) async throws -> URL {
+        outputURL: URL,
+        excludedTime: Double? = nil
+    ) async throws -> (url: URL, frameTime: Double) {
         let renderSize = CGSize(width: 1920, height: 1080)
 
         // 0. Ленивый (кэшированный) принт лица главного героя; nil → поведение как раньше
         let protagonistPrint = await protagonistService.protagonistFeaturePrint(for: sourceAsset.url)
 
         // 1. Умный поиск лучшего драматического кадра через Vision и скоринг
+        // (excludedTime исключает кадр прошлой обложки — перегенерация реально меняет картинку)
         let bestCandidate = try await candidateSelector.selectBestCandidate(
             sourceAsset: sourceAsset,
             segments: segments,
             renderSize: renderSize,
-            protagonistPrint: protagonistPrint
+            protagonistPrint: protagonistPrint,
+            excludedTime: excludedTime
         )
 
         // 2. Кинематографическая компоновка кадра, градиентов и монументальной типографики
@@ -770,7 +789,8 @@ final class LongformThumbnailGenerator: LongformThumbnailGeneratingProtocol, Sen
             renderSize: renderSize
         )
 
-        // 3. Экспорт в финальный JPEG 1920x1080
-        return try exporter.export(image: composedImage, to: outputURL, quality: 0.94)
+        // 3. Экспорт в финальный JPEG 1920x1080 + возврат тайм-кода кадра
+        let exportedURL = try exporter.export(image: composedImage, to: outputURL, quality: 0.94)
+        return (url: exportedURL, frameTime: bestCandidate.time)
     }
 }

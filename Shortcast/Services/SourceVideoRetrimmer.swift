@@ -18,6 +18,9 @@ protocol SourceVideoRetrimmingProtocol: Sendable {
 /// математическое проецирование субтитров и обновление метаданных клипа.
 final class SourceVideoRetrimmer: SourceVideoRetrimmingProtocol, Sendable {
 
+    /// Минимальная длительность сцены при обрезке/продлении (зеркало логики эссе).
+    static let minSceneDuration: Double = 3.0
+
     enum RetrimError: LocalizedError {
         case invalidRange(String)
         case sourceFileNotFound(URL)
@@ -28,6 +31,28 @@ final class SourceVideoRetrimmer: SourceVideoRetrimmingProtocol, Sendable {
             case .sourceFileNotFound(let url): return "Исходный файл фильма не найден: \(url.path)"
             }
         }
+    }
+
+    /// Приводит диапазон [start ... end] к допустимым границам фильма:
+    /// старт не раньше 0, конец не позже sourceDuration, длительность не меньше minSceneDuration.
+    /// Сначала толкает конец вправо до start + minSceneDuration; если упёрся в конец фильма —
+    /// отодвигает старт влево, сохраняя длительность minSceneDuration (но не раньше 0).
+    static func clampedRange(start: Double, end: Double, sourceDuration: Double) -> (start: Double, end: Double) {
+        // Защита от нулевой/отрицательной/бесконечной длительности исходника:
+        // работаем в «открытом» окне end + minSceneDuration.
+        let usableDuration = sourceDuration.isFinite && sourceDuration > 0 ? sourceDuration : end + minSceneDuration
+
+        var clampedStart = max(0.0, min(start, usableDuration))
+        var clampedEnd = min(max(end, clampedStart), usableDuration)
+
+        if clampedEnd < clampedStart + minSceneDuration {
+            clampedEnd = clampedStart + minSceneDuration
+            if clampedEnd > usableDuration {
+                clampedEnd = usableDuration
+                clampedStart = max(0.0, clampedEnd - minSceneDuration)
+            }
+        }
+        return (clampedStart, clampedEnd)
     }
 
     /// Выполняет повторную нарезку фрагмента из исходного фильма с новыми границами [newMovieStart ... newMovieEnd].
@@ -52,8 +77,13 @@ final class SourceVideoRetrimmer: SourceVideoRetrimmingProtocol, Sendable {
 
         let asset = AVURLAsset(url: sourceMovieURL)
         let assetDuration = (try? await asset.load(.duration).seconds) ?? 7200.0
-        let clampedStart = max(0.0, min(newMovieStart, assetDuration - 1.0))
-        let clampedEnd = min(newMovieEnd, assetDuration)
+        let range = SourceVideoRetrimmer.clampedRange(
+            start: newMovieStart,
+            end: newMovieEnd,
+            sourceDuration: assetDuration
+        )
+        let clampedStart = range.start
+        let clampedEnd = range.end
 
         guard clampedEnd > clampedStart + 0.5 else {
             throw RetrimError.invalidRange("Диапазон [\(clampedStart) ... \(clampedEnd)] выходит за пределы фильма (\(Int(assetDuration))с)")

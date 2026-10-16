@@ -61,6 +61,51 @@ struct SourceVideoRetrimmerTests {
         }
     }
 
+    @Test("clampedRange clamps negative start to zero")
+    func testClampedRangeNegativeStart() {
+        let range = SourceVideoRetrimmer.clampedRange(start: -5.0, end: 40.0, sourceDuration: 100.0)
+        #expect(range.start == 0.0)
+        #expect(range.end == 40.0)
+    }
+
+    @Test("clampedRange clamps end to sourceDuration")
+    func testClampedRangeEndBeyondSource() {
+        let range = SourceVideoRetrimmer.clampedRange(start: 80.0, end: 120.0, sourceDuration: 100.0)
+        #expect(range.start == 80.0)
+        #expect(range.end == 100.0)
+    }
+
+    @Test("clampedRange enforces min duration by pushing end right")
+    func testClampedRangeMinDurationPushesEnd() {
+        let range = SourceVideoRetrimmer.clampedRange(start: 10.0, end: 11.0, sourceDuration: 100.0)
+        #expect(range.start == 10.0)
+        #expect(range.end == 10.0 + SourceVideoRetrimmer.minSceneDuration)
+    }
+
+    @Test("clampedRange pushes start left when end hits source duration")
+    func testClampedRangeMinDurationPushesStartLeft() {
+        let range = SourceVideoRetrimmer.clampedRange(start: 99.0, end: 99.5, sourceDuration: 100.0)
+        #expect(range.end == 100.0)
+        #expect(range.start == 100.0 - SourceVideoRetrimmer.minSceneDuration)
+        #expect(range.end - range.start == SourceVideoRetrimmer.minSceneDuration)
+    }
+
+    @Test("clampedRange leaves a valid range unchanged")
+    func testClampedRangeNominalUnchanged() {
+        let range = SourceVideoRetrimmer.clampedRange(start: 10.0, end: 40.0, sourceDuration: 100.0)
+        #expect(range.start == 10.0)
+        #expect(range.end == 40.0)
+    }
+
+    @Test("clampedRange protects against zero, negative or NaN sourceDuration")
+    func testClampedRangeInvalidSourceDuration() {
+        for duration in [0.0, -50.0, Double.nan] {
+            let range = SourceVideoRetrimmer.clampedRange(start: 10.0, end: 40.0, sourceDuration: duration)
+            #expect(range.start == 10.0)
+            #expect(range.end == 40.0)
+        }
+    }
+
     // MARK: - Helpers
 
     @MainActor
