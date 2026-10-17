@@ -190,6 +190,153 @@ struct LongformCultMomentsTests {
         #expect(roundtripped == moment)
     }
 
+    // MARK: - Гонка таймаута, обрыв потока и спасение обрезанного JSON (D2)
+
+    /// runner подменяет модель: гонка, отмена и ранний выход проверяются без MLX-контейнера.
+    @Test("Таймаут не молчит: timedOut и cut наблюдаемы, оборванный поток засчитан в 0 символов")
+    func testTimeoutIsNotSilent() async {
+        let outcome = await CultMomentProposalService.proposeWithRunner(
+            movieTitle: "Несуществующий Фильм",
+            concept: makeDirectorConcept(),
+            transcriptSample: "Я видел корабли, горящие над Орионом",
+            runner: { _, _ in
+                try? await Task.sleep(nanoseconds: 1_000_000_000) // 1 с >> таймаута 0,1 с → гонку выигрывает таймаут
+                return nil
+            },
+            timeout: 0.1)
+        #expect(outcome.timedOut == true)
+        // cut == true — наблюдаемый признак не-тишины: задача обрыва сама залогировала ОБРВAN
+        #expect(outcome.cut == true)
+        #expect(outcome.streamedChars == 0)
+        #expect(outcome.moments.isEmpty)
+    }
+
+    /// Замеренный случай D2: поток обрван таймаутом посреди массива — спэйсэлл обязан
+    /// отработать именно на этом пути, а не только на усечении по token limit.
+    @Test("Обрыв потока таймаутом посреди массива: спасённые моменты доходят до вызывающего")
+    func testSalvageWorksOnTimeoutCut() async {
+        let truncated = """
+        [
+          {"quoteFragments": ["я видел корабли", "видел кораббли горящие"], "rationale": "Реплика", "thesisRelevance": "Тема", "position": "середина", "positionPercent": 48},
+          {"quoteFragments": [], "rationale": "Безмолвный финал", "thesisRelevance": "Тема", "position": "финал", "positionPercent": "96"},
+          {"quoteFragments": ["тут поток обрыва
+        """
+        let outcome = await CultMomentProposalService.proposeWithRunner(
+            movieTitle: "Несуществующий Фильм",
+            concept: makeDirectorConcept(),
+            transcriptSample: "Я видел корабли, горящие над Орионом",
+            runner: { _, meter in
+                meter.add(truncated.count) // продакшн-раннер кормит метр по мере стрима токенов
+                try? await Task.sleep(nanoseconds: 600_000_000) // 0,6 с >> таймаута 0,1 с → отмена наступает в стриме
+                return truncated
+            },
+            timeout: 0.1)
+        #expect(outcome.timedOut == true)
+        #expect(outcome.cut == true)
+        #expect(outcome.moments.count == 2)
+        #expect(outcome.streamedChars == truncated.count)
+    }
+
+    @Test("Обрезанный посреди объекта JSON спасается: два целых момента вместо нуля")
+    func testParseSalvagesTruncatedArray() throws {
+        // Ровно форма огрызка из логов: третий объект оборван на середине строки
+        let truncated = """
+        [
+          {"quoteFragments": ["я видел корабли", "видел кораббли горящие"], "rationale": "Реплика", "thesisRelevance": "Тема", "position": "середина", "positionPercent": 48},
+          {"quoteFragments": [], "rationale": "Безмолвный финал", "thesisRelevance": "Тема", "position": "финал", "positionPercent": "96"},
+          {"quoteFragments": ["тут поток обрыва
+        """
+
+        let prefix = try #require(CultMomentProposalService.balancedArrayPrefix(from: truncated))
+        #expect(prefix.hasSuffix("]"))
+
+        let moments = CultMomentProposalService.parseMoments(from: truncated)
+        #expect(moments.count == 2)
+        let first = try #require(moments.first)
+        #expect(first.quoteFragments == ["я видел корабли", "видел кораббли горящие"])
+        // Безмолвный момент (пустые цитаты) обязан выжить — его подтвердит якорь по позиции
+        let second = try #require(moments.dropFirst().first)
+        #expect(second.quoteFragments.isEmpty)
+        #expect(second.positionHint == "финал")
+        #expect(second.positionPercent == 96.0)
+
+        // Целый массив спасатель не трогает (happy path прежний)
+        let complete = """
+        [{"quoteFragments": ["я видел корабли"], "rationale": "Р", "thesisRelevance": "Т", "positionPercent": 48},
+         {"quoteFragments": [], "rationale": "Б", "thesisRelevance": "Т", "position": "финал"}]
+        """
+        #expect(CultMomentProposalService.parseMoments(from: complete).count == 2)
+
+        // Мусор с собственной «]» ПОСЛЕ закрытого массива не должен терять валидный результат
+        let junkAfter = #"[{"quoteFragments": ["я видел корабли"], "positionPercent": 48}] (см. также ]"#
+        let closed = try #require(CultMomentProposalService.balancedArrayPrefix(from: junkAfter))
+        #expect(closed == #"[{"quoteFragments": ["я видел корабли"], "positionPercent": 48}]"#)
+        #expect(CultMomentProposalService.parseMoments(from: junkAfter).count == 1)
+
+        // Проза/чекбоксы со своими скобками ПЕРЕД массивом не сбивают якорь спэйсэлла
+        let proseBefore = """
+        - [см. также]
+        - [ ]
+        [{"quoteFragments": ["я видел корабли"]}, {"quoteFragments
+        """
+        let anchored = try #require(CultMomentProposalService.balancedArrayPrefix(from: proseBefore))
+        #expect(anchored == #"[{"quoteFragments": ["я видел корабли"]}]"#)
+
+        // Спасать нечего: ни одного целого элемента массива
+        #expect(CultMomentProposalService.balancedArrayPrefix(from: "[{\"quoteFragments\": [\"обрыв") == nil)
+        #expect(CultMomentProposalService.balancedArrayPrefix(from: "проза без массива") == nil)
+    }
+
+    @Test("Первая попытка — проза, вторая (с суффиксом ВНИМАНИЕ) — валидный массив")
+    func testSecondAttemptAccepted() async throws {
+        let outcome = await CultMomentProposalService.proposeWithRunner(
+            movieTitle: "Несуществующий Фильм",
+            concept: makeDirectorConcept(),
+            transcriptSample: "Я видел корабли, горящие над Орионом",
+            runner: { prompt, meter in
+                let text = prompt.contains("ВНИМАНИЕ")
+                    ? #"[{"quoteFragments": ["я видел корабли"], "rationale": "Реплика", "thesisRelevance": "Тема"}]"#
+                    : "Извините, вот описание культовой сцены: герой стоит под дождём."
+                meter.add(text.count) // продакшн-раннер кормит метр по мере стрима токенов
+                return text
+            },
+            timeout: 30)
+        #expect(outcome.timedOut == false)
+        #expect(outcome.cut == false)
+        #expect(outcome.moments.count == 1)
+        let moment = try #require(outcome.moments.first)
+        #expect(moment.quoteFragments == ["я видел корабли"])
+        #expect(outcome.streamedChars > 0)
+    }
+
+    /// Счётчик вызовов runner'а: все вызовы идут из одной задачи генерации — однопоточно.
+    private final class AttemptCounter: @unchecked Sendable {
+        private(set) var count = 0
+        func record() { count += 1 }
+    }
+
+    @Test("Попытка 1 съела больше 0,6 бюджета стадии — попытки 2-3 не запускаются")
+    func testEarlyOutWhenAttemptEatsBudget() async {
+        let calls = AttemptCounter()
+        let outcome = await CultMomentProposalService.proposeWithRunner(
+            movieTitle: "Несуществующий Фильм",
+            concept: makeDirectorConcept(),
+            transcriptSample: "Я видел корабли, горящие над Орионом",
+            runner: { _, meter in
+                calls.record()
+                let text = "проза вместо JSON"
+                meter.add(text.count)
+                try? await Task.sleep(nanoseconds: 700_000_000) // > 0,6 · 1 с накопленного бюджета стадии
+                return text
+            },
+            timeout: 1.0,
+            attempts: 3)
+        // Ранний выход обязан сработать до истечения бюджета; если машина притормозит
+        // и победит таймаут, попытки тоже не повторяются — поэтому timedOut не проверяем
+        #expect(calls.count == 1)
+        #expect(outcome.moments.isEmpty)
+    }
+
     // MARK: - Director A/B
 
     private func makeDirectorTranscript() -> Transcript {

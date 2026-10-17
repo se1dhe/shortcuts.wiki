@@ -298,8 +298,11 @@ struct EssayOutlineReviewServiceTests {
     @Test("applyFixes: drop удаляет сцену, остальные акты и метаданные арки не трогаются")
     func applyFixesDropsScene() {
         let arc = makeArc()
+        // D16: дроп обязан оставить акт в ≥80% бюджета; при канонических 257.4с акта II
+        // (180с футажа) дроп — это 47% бюджета, поэтому фикстура получает честные сытные бюджеты
         let updated = EssayOutlineReviewService.applyFixes(
-            [fix(.drop, scene: "S4")], to: arc, outline: makeOutline())
+            [fix(.drop, scene: "S4")], to: arc, outline: makeOutline(),
+            actBudgets: [120, 140, 120, 120])
         #expect(updated != nil)
         #expect(updated?.acts[1].segments == [seg(500, 560), seg(900, 960)])
         #expect(updated?.acts[0].segments == arc.acts[0].segments)
@@ -315,16 +318,85 @@ struct EssayOutlineReviewServiceTests {
     func applyFixesRejectsBadDrops() {
         let repeated = EssayOutlineReviewService.applyFixes(
             [fix(.drop, scene: "S4"), fix(.drop, scene: "S4")],
-            to: makeArc(), outline: makeOutline())
+            to: makeArc(), outline: makeOutline(), actBudgets: [120, 140, 120, 120])
         #expect(repeated?.acts[1].segments == [seg(500, 560), seg(900, 960)])
 
+        // акт III: 120с футажа при бюджете 70с — один drop оставляет 60с ≥ 80% (56с),
+        // второй блокируется правилом «акт не может остаться без сцен»
         let emptying = EssayOutlineReviewService.applyFixes(
             [fix(.drop, scene: "S6"), fix(.drop, scene: "S7")],
-            to: makeArc(), outline: makeOutline())
+            to: makeArc(), outline: makeOutline(), actBudgets: [120, 140, 70, 120])
         #expect(emptying?.acts[2].segments == [seg(1300, 1360)])
 
         #expect(EssayOutlineReviewService.applyFixes(
-            [fix(.drop, scene: "S99")], to: makeArc(), outline: makeOutline()) == nil)
+            [fix(.drop, scene: "S99")], to: makeArc(), outline: makeOutline(),
+            actBudgets: [120, 140, 70, 120]) == nil)
+    }
+
+    @Test("applyFixes: drop не оставляет акт ниже 80% его бюджета (D16)")
+    func testDropRespectsBudgetFloor() {
+        // акт II = 180с футажа при каноническом бюджете 257.4с: после дропа 120с = 47% бюджета
+        let starved = EssayOutlineReviewService.applyFixes(
+            [fix(.drop, scene: "S4")], to: makeArc(), outline: makeOutline(),
+            actBudgets: [93.6, 257.4, 273.0, 156.0])
+        #expect(starved == nil)
+        // тот же drop при сытном бюджете 140с: 120с = 86% ≥ пола 80% — применён
+        let fed = EssayOutlineReviewService.applyFixes(
+            [fix(.drop, scene: "S4")], to: makeArc(), outline: makeOutline(),
+            actBudgets: [120, 140, 120, 120])
+        #expect(fed?.acts[1].segments == [seg(500, 560), seg(900, 960)])
+        // граница пола 80%: бюджет 149с → пол 119.2с ≤ остатка 120с (применён),
+        // бюджет 151с → пол 120.8с > остатка (отклонён)
+        #expect(EssayOutlineReviewService.applyFixes(
+            [fix(.drop, scene: "S4")], to: makeArc(), outline: makeOutline(),
+            actBudgets: [149, 149, 149, 149])?.acts[1].segments
+            == [seg(500, 560), seg(900, 960)])
+        #expect(EssayOutlineReviewService.applyFixes(
+            [fix(.drop, scene: "S4")], to: makeArc(), outline: makeOutline(),
+            actBudgets: [151, 151, 151, 151]) == nil)
+    }
+
+    @Test("applyFixes: drop не сжимает эссе ниже 85% исходного хронометража (D16)")
+    func testDropRespectsEssayFloor() {
+        // эссе 12 сцен по 60с = 720с, пол 85% = 612с. Каждый акт-двойка сытный
+        // (240с футажа после дропа ≥ 80% от бюджета 290с) — связывает именно пол эссе
+        let arc = LongformNarrativeArc(
+            movieTitle: "Револьвер", concept: concept,
+            acts: [
+                LongformAct(
+                    type: .hook, title: "Хук", dramaticBeat: "Старт",
+                    segments: (0..<5).map { seg(100.0 + Double($0) * 200, 160.0 + Double($0) * 200) }),
+                LongformAct(
+                    type: .downfall, title: "Падение", dramaticBeat: "Провал",
+                    segments: (0..<5).map { seg(1100.0 + Double($0) * 200, 1160.0 + Double($0) * 200) }),
+                LongformAct(type: .struggle, title: "Борьба", dramaticBeat: "Отпуск",
+                            segments: [seg(2100, 2160)]),
+                LongformAct(type: .catharsis, title: "Катарсис", dramaticBeat: "Прорыв",
+                            segments: [seg(2300, 2360)])
+            ],
+            summary: "Саммари")
+        let budgets: [Double] = [290, 290, 60, 60]
+        var refs: [EssayOutlineModel.SceneRef] = []
+        for (actIndex, act) in arc.acts.enumerated() {
+            for segmentIndex in act.segments.indices {
+                refs.append(EssayOutlineModel.SceneRef(
+                    id: "S\(refs.count + 1)", actIndex: actIndex, segmentIndex: segmentIndex,
+                    isTerminalClip: false))
+            }
+        }
+        let outline = EssayOutlineModel(text: "заглушка", scenes: refs, reserve: [])
+        let actIWithoutFirst = (1..<5).map { seg(100.0 + Double($0) * 200, 160.0 + Double($0) * 200) }
+        // первый drop: акт I 300→240с (83% бюджета), эссе 720→660с (92%) — применён
+        let one = EssayOutlineReviewService.applyFixes(
+            [fix(.drop, scene: "S1")], to: arc, outline: outline, actBudgets: budgets)
+        #expect(one?.acts[0].segments == actIWithoutFirst)
+        // второй drop из другого акта: акт II остался бы в 83% бюджета, но эссе упало бы
+        // до 600с = 83% < 85% — правка отклоняется
+        let two = EssayOutlineReviewService.applyFixes(
+            [fix(.drop, scene: "S1"), fix(.drop, scene: "S6")],
+            to: arc, outline: outline, actBudgets: budgets)
+        #expect(two?.acts[0].segments == actIWithoutFirst)
+        #expect(two?.acts[1].segments == arc.acts[1].segments)
     }
 
     @Test("applyFixes: reorder — точная перестановка сцен акта")
@@ -452,15 +524,17 @@ struct EssayOutlineReviewServiceTests {
         let updated = EssayOutlineReviewService.applyFixes(
             [fix(.reorder, act: 1, scenes: ["S5", "S4", "S3"]),
              fix(.drop, scene: "S4")],
-            to: makeArc(), outline: makeOutline())
+            to: makeArc(), outline: makeOutline(), actBudgets: [120, 140, 120, 120])
         #expect(updated?.acts[1].segments == [seg(900, 960), seg(500, 560)])
     }
 
     @Test("applyFixes: не больше 5 применённых правок за раунд")
     func applyFixesCapsAtFive() {
+        // D16: пять шестидесятисекундных дропов съели бы 62% эссе — первые пять сцен
+        // фикстуры укорочены до 1с, чтобы потолок правок (5) остался единственным ограничителем
         let acts = [LongformAct(
             type: .hook, title: "Хук", dramaticBeat: "Старт",
-            segments: (0..<8).map { seg(Double($0) * 100, Double($0) * 100 + 60) })]
+            segments: (0..<8).map { seg(Double($0) * 100, Double($0) * 100 + ($0 < 5 ? 1 : 60)) })]
         let arc = LongformNarrativeArc(
             movieTitle: "Револьвер", concept: concept, acts: acts, summary: "Саммари")
         let outline = EssayOutlineModel(

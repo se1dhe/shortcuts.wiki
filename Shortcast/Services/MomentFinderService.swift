@@ -635,66 +635,6 @@ final class MomentFinderService {
         }
     }
 
-    /// Генерирует адаптивные названия и драматургические задачи 4 актов кино-эссе под тему фильма
-    func analyzeActDescriptors(
-        movieTitle: String,
-        movieYear: String = "",
-        concept: ThematicConcept,
-        dossier: FilmDossier? = nil
-    ) async -> [LongformActDescriptor]? {
-        guard let container else {
-            Self.log("analyzeActDescriptors skipped: no model loaded")
-            return nil
-        }
-
-        let s = profile.sampling
-        var params = GenerateParameters(
-            maxTokens: 768,
-            temperature: 0.4,
-            topP: s.topP,
-            topK: s.topK,
-            minP: s.minP,
-            repetitionPenalty: s.repetitionPenalty)
-        params.maxKVSize = s.maxKVSize
-        params.kvBits = s.kvBits
-
-        let instructions = LongformActNamingService.actNamingSystemPrompt(
-            movieTitle: movieTitle,
-            movieYear: movieYear,
-            concept: concept
-        )
-
-        let session = ChatSession(
-            container,
-            instructions: instructions,
-            generateParameters: params,
-            additionalContext: ["enable_thinking": false])
-
-        var promptParts: [String] = []
-        let year = movieYear.trimmingCharacters(in: .whitespacesAndNewlines)
-        promptParts.append(year.isEmpty ? "Фильм: «\(movieTitle)»" : "Фильм: «\(movieTitle)» (\(year))")
-        promptParts.append("Тема эссе: «\(concept.word)»")
-        promptParts.append("Слоган: \(concept.tagline)")
-        promptParts.append("Философский тезис: \(concept.philosophicalPremise)")
-        if let dossier {
-            promptParts.append(Self.dossierPromptSection(dossier))
-        }
-        promptParts.append("Придумай названия и драматургические задачи для 4 актов. Верни СТРОГО валидный JSON-массив из 4 объектов:")
-        let userPrompt = promptParts.joined(separator: "\n\n")
-
-        do {
-            var raw = ""
-            for try await chunk in session.streamResponse(to: userPrompt) {
-                raw += chunk
-            }
-            Self.log("analyzeActDescriptors output (\(raw.count) chars)")
-            return LongformActNamingService.parseActDescriptors(from: raw)
-        } catch {
-            Self.log("analyzeActDescriptors FAILED: \(type(of: error)) — \(error.localizedDescription)")
-            return nil
-        }
-    }
-
     /// Generates deep philosophical themes/concepts for a film using the Director model (backward compatibility).
     func generateThematicConcepts(transcriptSample: String, movieTitle: String, movieOverview: String? = nil) async -> [ThematicConcept] {
         if let analysis = await analyzeThematicCore(

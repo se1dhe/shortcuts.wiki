@@ -29,9 +29,7 @@ final class GenreThematicTaxonomyTests: XCTestCase {
 
     func testRomanceMovieHasZeroCrimeOrPowerTropes() {
         let concepts = GenreThematicTaxonomy.synthesizeAdaptiveConcepts(
-            movieTitle: "Дом у озера",
-            genres: ["мелодрама", "фэнтези", "драма"],
-            overview: "История любви архитектора и женщины-врача, разделенных двумя годами во времени через загадочный почтовый ящик."
+            genres: ["мелодрама", "фэнтези", "драма"]
         )
 
         XCTAssertFalse(concepts.isEmpty)
@@ -54,17 +52,17 @@ final class GenreThematicTaxonomyTests: XCTestCase {
         let service = LongformThematicService()
 
         // 1. «Дом у озера»
-        let lakeHouseConcepts = service.fallbackConcepts(for: "Дом у озера", genres: ["мелодрама", "фэнтези"])
+        let lakeHouseConcepts = service.fallbackConcepts(genres: ["мелодрама", "фэнтези"])
         XCTAssertEqual(lakeHouseConcepts.first?.word, "Время")
         XCTAssertTrue(lakeHouseConcepts.contains { $0.word == "Разлука" })
 
         // 2. Неизвестный фильм, но с жанром Комедия
-        let comedyConcepts = service.fallbackConcepts(for: "Неизвестный фильм 2026", genres: ["комедия"])
+        let comedyConcepts = service.fallbackConcepts(genres: ["комедия"])
         XCTAssertTrue(comedyConcepts.contains { $0.word == "Абсурд" || $0.word == "Искренность" || $0.word == "Хаос" })
         XCTAssertFalse(comedyConcepts.contains { $0.word == "Власть" })
 
         // 3. Неизвестный фильм с жанром Ужасы
-        let horrorConcepts = service.fallbackConcepts(for: "Темный лес", genres: ["ужасы"])
+        let horrorConcepts = service.fallbackConcepts(genres: ["ужасы"])
         XCTAssertTrue(horrorConcepts.contains { $0.word == "Страх" || $0.word == "Изоляция" })
     }
 

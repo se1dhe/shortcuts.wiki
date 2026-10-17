@@ -13,6 +13,19 @@ struct EssayDirectorService: Sendable {
     private static let canonicalOrder: [LongformActType] = [.hook, .downfall, .struggle, .catharsis]
     private static let actProgressFractions: [Double] = [0.10, 0.14, 0.18, 0.22]
 
+    /// D1/D6: насколько разрешено тянуть доборку назад, в хвост окна предыдущего акта.
+    static let starvedWidenBackwardSeconds: Double = 240.0
+    /// Окно «разреженное», если реплики покрывают меньше этой доли его хронометража.
+    static let starvedSpeechCoverage = 0.25
+    /// D17: отступ от титров и коридор длины механического финального клипа.
+    static let wordlessTailMargin: Double = 8.0
+    static let wordlessClipMinDuration: Double = 20.0
+    static let wordlessClipMaxDuration: Double = 45.0
+    /// Плотность речи ниже этой границы = кадр без осмысленного диалога.
+    static let wordlessDensityThreshold: Double = 0.5
+    /// Акт IV уже «дошёл до финала» — якорь не нужен.
+    static let filmEndReachedFraction = 0.90
+
     /// Полная композиция 4-актного эссе. Прогресс: 0.06 старт → 0.10/0.14/0.18/0.22 акты →
     /// 0.24 схема готова (дальше рендер-пайплайн занимает 0.25-0.95).
     func composeArc(
@@ -20,7 +33,6 @@ struct EssayDirectorService: Sendable {
         concept: ThematicConcept,
         movieTitle: String,
         beats: [FilmBeat]?,
-        llmActs: [LongformActDescriptor]?,
         cultMoments: [CultMoment],
         filmDuration: Double?,
         targetDuration: Double,
@@ -46,7 +58,8 @@ struct EssayDirectorService: Sendable {
                 totalMovieDuration: total, isFullMovie: isFullMovie)
         let usedBeatMap = llmWindows != nil
         if !usedBeatMap {
-            Self.logger.notice("composeArc: бит-карта не дала окон — работаем на легаси-окнах")
+            let beatCount = beats?.count ?? 0
+            Self.logger.notice("composeArc: бит-карта не дала окон (\(beatCount, privacy: .public) битов) — легаси-окна по фильму \(Int(total), privacy: .public)с")
         }
 
         // (3) Терминальные безмолвные финалы: бюджет акта 4 урезается ЗАРАНЕЕ (паритет :109-111)
@@ -55,9 +68,11 @@ struct EssayDirectorService: Sendable {
         var budgets = Self.canonicalOrder.map { clampedTarget * $0.targetDurationRatio }
         budgets[3] = max(30.0, budgets[3] - terminalClipTotal)
 
-        // Названия/задачи актов нужны уже промптам композиции — резолвим один раз
-        let descriptors = LongformNarrativeDirector.resolveActDescriptors(
-            llmActs: llmActs, concept: concept, movieTitle: movieTitle)
+        // Названия/задачи актов нужны уже промптам композиции — резолвим один раз. До монтажа
+        // описывать сцены нечем, поэтому это типы актов без битов; тексты пишет пост-монтажная
+        // стадия заземления.
+        let descriptors = LongformNarrativeDirector.honestActDescriptors(
+            acts: [], transcript: Transcript(segments: [], language: nil))
 
         let director = LongformNarrativeDirector()
         let expander = EssaySceneExpander()
@@ -69,6 +84,8 @@ struct EssayDirectorService: Sendable {
         var actMenusByIndex: [[SceneCandidate]] = []
         var outcomes: [ActCompositionOutcome] = []
         var appendedTerminalClips: [TimeSegment] = []
+        var wordlessSpans: [TimeSegment] = []
+        var takenTaglines: Set<String> = []
 
         // (4) Поктовая композиция по актам в каноническом порядке
         for (actIndex, actType) in Self.canonicalOrder.enumerated() {
@@ -85,12 +102,15 @@ struct EssayDirectorService: Sendable {
                 return min(matched.end, window.upperBound) > max(matched.start, window.lowerBound)
             }
 
+            // D7: кандидат ≈ бюджет/3, а не целый акт — иначе акт из 5 выбранных LLM-сцен
+            // схлопывался в одну при сносе переполнения
+            let sceneTarget = Self.sceneTargetDuration(budget: budget)
             let menu = director.candidateSceneMenu(
                 from: segments,
                 in: window,
                 minStartTime: minStart,
                 usedRanges: usedRanges,
-                sceneTargetDuration: min(budget, 85.0),
+                sceneTargetDuration: sceneTarget,
                 concept: concept,
                 actType: actType,
                 cultMoments: actCultMoments,
@@ -102,11 +122,49 @@ struct EssayDirectorService: Sendable {
                 actType: actType,
                 usedRanges: usedRanges,
                 startingID: menu.count + 1)
-            let mergedMenu = Self.mergedMenu(menu: menu, expansions: expansions)
+            var mergedMenu = Self.mergedMenu(menu: menu, expansions: expansions)
+
+            // D6: пустое меню на разреженном окне = LLM-вызов впустую (модели нечего выбирать).
+            // Одно перестроение на окне, расширенном назад; minStart обычного LLM-меню
+            // остаётся хронологичным (:95), здесь назад тянет именно reconstruct.
+            var menuWindow = window
+            if mergedMenu.isEmpty,
+               Self.isWindowStarved(segments: segments, window: window, minStart: minStart) {
+                let widened = Self.widenedStarvedWindow(window: window, lastActEnd: lastActEnd)
+                if widened != window {
+                    let retryMenu = director.candidateSceneMenu(
+                        from: segments,
+                        in: widened,
+                        minStartTime: widened.lowerBound,
+                        usedRanges: usedRanges,
+                        sceneTargetDuration: sceneTarget,
+                        concept: concept,
+                        actType: actType,
+                        cultMoments: actCultMoments,
+                        maxCandidates: EssayActCompositionService.maxMenuCandidates)
+                    let retryExpansions = expander.cultSceneCandidates(
+                        for: actCultMoments,
+                        in: widened,
+                        segments: segments,
+                        actType: actType,
+                        usedRanges: usedRanges,
+                        startingID: retryMenu.count + 1)
+                    let retry = Self.mergedMenu(menu: retryMenu, expansions: retryExpansions)
+                    if !retry.isEmpty {
+                        mergedMenu = retry
+                        menuWindow = widened
+                        Self.logger.notice("composeArc \(actType.rawValue, privacy: .public): меню пустое в окне \(Int(window.lowerBound), privacy: .public)–\(Int(window.upperBound), privacy: .public)с — перестроено на расширенном назад \(Int(widened.lowerBound), privacy: .public)–\(Int(widened.upperBound), privacy: .public)с, кандидатов \(retry.count, privacy: .public)")
+                    } else {
+                        Self.logger.notice("\(Self.emptyMenuNotice(actType: actType, window: window, widened: widened, candidates: retry.count), privacy: .public)")
+                    }
+                } else {
+                    Self.logger.notice("\(Self.emptyMenuNotice(actType: actType, window: window, widened: nil, candidates: 0), privacy: .public)")
+                }
+            }
             actMenusByIndex.append(mergedMenu)
 
             let windowContext = Self.cappedContext(
-                LongformThematicService.stratifiedThematicSample(from: transcript, in: window),
+                LongformThematicService.stratifiedThematicSample(from: transcript, in: menuWindow),
                 limit: EssayActCompositionService.windowedContextChars)
             let menuText = EssayActCompositionService.serializeMenu(
                 candidates: mergedMenu, cultMoments: actCultMoments, actType: actType, budget: budget)
@@ -129,10 +187,12 @@ struct EssayDirectorService: Sendable {
                 menuText: menuText,
                 windowContext: windowContext,
                 budget: budget,
-                llm: llm)
+                llm: llm,
+                hasCultMoments: !actCultMoments.isEmpty)
             let validated = EssayActCompositionService.validate(
                 selection: selection, candidates: mergedMenu, cultMoments: actCultMoments,
-                budget: budget, actType: actType, sceneTexts: sceneTexts)
+                budget: budget, actType: actType, sceneTexts: sceneTexts,
+                conceptTagline: concept.tagline, takenTaglines: takenTaglines)
 
             var actSegments: [TimeSegment]
             var tagline: String?
@@ -148,26 +208,33 @@ struct EssayDirectorService: Sendable {
                 filledPercent = validated.filledPercent
 
                 // Недобор < 85%: один эвристический chaining-проход на остаток бюджета,
-                // мерж через тот же дедуп 25с; что осталось — принимается и логируется
+                // мерж через тот же дедуп 25с; что осталось — принимается и логируется.
+                // D1: на разреженном окне добор идёт в окне, расширенном назад (иначе
+                // акту нечем закрывать бюджет — 12% заполнения в прогоне «Идентичность»).
                 let llmTotal = actSegments.reduce(0.0) { $0 + $1.duration }
                 if llmTotal < budget * EssayActCompositionService.budgetFillMinimum {
+                    let starved = Self.isWindowStarved(segments: segments, window: window,
+                                                        minStart: minStart)
+                    let topUpWindow = starved
+                        ? Self.widenedStarvedWindow(window: window, lastActEnd: lastActEnd)
+                        : window
                     let topUp = director.heuristicActSegments(
                         from: segments,
-                        in: window,
-                        minStartTime: minStart,
+                        in: topUpWindow,
+                        minStartTime: starved ? topUpWindow.lowerBound : minStart,
                         usedRanges: usedRanges + actSegments,
                         targetDuration: max(0.0, budget - llmTotal),
                         concept: concept,
                         actType: actType,
                         chainCeiling: chainCeiling,
                         cultMoments: actCultMoments)
-                    let merged = Self.mergeWithoutOverlaps(into: actSegments, additions: topUp)
-                    let addedCount = merged.count - actSegments.count
-                    if addedCount > 0 {
-                        actSegments = merged
-                        filledPercent = actSegments.reduce(0.0) { $0 + $1.duration } / budget
-                        Self.logger.notice("composeArc \(actType.rawValue, privacy: .public): недобор закрыт эвристикой (+\(addedCount, privacy: .public) сегм.)")
-                    }
+                    let topped = Self.applyTopUp(
+                        into: actSegments, additions: topUp, actType: actType, starved: starved,
+                        deficitPercent: 100 - Int((llmTotal / budget * 100).rounded()),
+                        widenedLowerBound: topUpWindow.lowerBound)
+                    actSegments = topped.segments
+                    filledPercent = actSegments.reduce(0.0) { $0 + $1.duration } / budget
+                    Self.logger.notice("\(topped.notice, privacy: .public)")
                 }
             } else {
                 // LLM-путь не дал сцен — эвристика акта (цепочкой, как сегодняшний монтаж)
@@ -196,7 +263,7 @@ struct EssayDirectorService: Sendable {
                     source = .synthetic
                     droppedInvalidIDs = 0
                     filledPercent = 1.0
-                    Self.logger.notice("composeArc \(actType.rawValue, privacy: .public): эвристика пуста — синтетический сегмент")
+                    Self.logger.notice("composeArc \(actType.rawValue, privacy: .public): эвристика пуста — синтетический сегмент \(Int(start), privacy: .public)–\(Int(synthetic.end), privacy: .public)с из бюджета \(Int(budget), privacy: .public)с")
                 }
             }
 
@@ -207,7 +274,26 @@ struct EssayDirectorService: Sendable {
                     actSegments.append(candidate.clip)
                     appendedTerminalClips.append(candidate.clip)
                 }
+                // D17: механический якорь финала. Терминальные культ-клипы зависят от
+                // подтверждённых моментов (D2 их убивал), а последние ~17% плёнок скорер по
+                // диалогам не достает — без этого акта IV заканчивался на 82% хронометража.
+                let coveredUntil = actSegments.map(\.end).max() ?? lastActEnd
+                if let anchor = Self.wordlessEndingClip(
+                    filmDuration: filmDuration ?? total,
+                    transcriptSegments: segments,
+                    coveredUntil: coveredUntil,
+                    reservedBy: usedRanges + actSegments) {
+                    actSegments.append(anchor.clip)
+                    // wordless ⇒ «БЕЗМОЛВНЫЙ КУЛЬТОВЫЙ ФИНАЛ» для ревью (не дропается/не свапается)
+                    // + глушение субтитров в рендере; плотная чистая речь остаётся обычным футажем
+                    if anchor.wordless {
+                        appendedTerminalClips.append(anchor.clip)
+                        wordlessSpans.append(anchor.clip)
+                    }
+                }
             }
+
+            if let tagline { takenTaglines.insert(tagline) }
 
             usedRanges.append(contentsOf: actSegments)
             lastActEnd = actSegments.map(\.end).max() ?? lastActEnd
@@ -219,7 +305,10 @@ struct EssayDirectorService: Sendable {
                 source: source,
                 droppedInvalidIDs: droppedInvalidIDs,
                 filledPercent: filledPercent))
-            Self.logger.notice("composeArc \(actType.rawValue, privacy: .public): \(actSegments.count) сегм., источник \(source.rawValue, privacy: .public), заполнение \(Int(filledPercent * 100), privacy: .public)%")
+            // D8: сколько модель просила и сколько отброшено — иначе схлопование акта
+            // в один футаж (D7) было видно только ручным свериванием «сцены …» с «N сегм.»
+            let askedCount = selection?.orderedSceneIDs.count ?? 0
+            Self.logger.notice("composeArc \(actType.rawValue, privacy: .public): \(actSegments.count, privacy: .public) сегм., источник \(source.rawValue, privacy: .public), заполнение \(Int(filledPercent * 100), privacy: .public)%, LLM просил \(askedCount, privacy: .public), отброшено невалидных id \(droppedInvalidIDs, privacy: .public)")
         }
 
         // Резерв для ревью-свапов: топ-5 невыбранных кандидатов акта без пересечений
@@ -246,7 +335,8 @@ struct EssayDirectorService: Sendable {
             acts: acts,
             summary: "Сквозное 4-актное эссе «\(concept.word)» по фильму «\(movieTitle)»",
             mood: "dramatic",
-            cultMoments: cultMoments)
+            cultMoments: cultMoments,
+            wordlessSpans: wordlessSpans)
 
         let report = EssayCompositionReport(
             actOutcomes: outcomes,
@@ -258,6 +348,130 @@ struct EssayDirectorService: Sendable {
 
         progress(0.24, "Схема монтажа готова...")
         return EssayCompositionResult(arc: arc, report: report)
+    }
+
+    // MARK: - Механика окон и финала (чистые статики, тестируются без модели)
+
+    /// D7: ширина одного кандидата меню. Акт обязан держаться на 3–5 сценах, а не на одном
+    /// куске на весь бюджет; коридор 24–60с не даёт ни дробления, ни монолита.
+    static func sceneTargetDuration(budget: Double) -> Double {
+        min(max(budget / 3.0, 24.0), 60.0)
+    }
+
+    /// D1/D6: «разреженное» окно — после minStart реплики покрывают меньше
+    /// starvedSpeechCoverage его хронометража (хвост фильма с Whisper-мусором именно такое).
+    static func isWindowStarved(segments: [TranscriptSegment], window: ClosedRange<Double>,
+                                minStart: Double) -> Bool {
+        let lower = max(window.lowerBound, minStart)
+        let upper = window.upperBound
+        guard upper > lower else { return true }
+        let covered = segments.reduce(0.0) { total, segment in
+            let hi = min(segment.end, upper)
+            let lo = max(segment.start, lower)
+            return hi > lo ? total + (hi - lo) : total
+        }
+        return covered / (upper - lower) < Self.starvedSpeechCoverage
+    }
+
+    /// D1: добор/перестроение меню разрешено тянуть назад, но не раньше конца предыдущего
+    /// акта (иначе акт начнётся материалом, уже показанным выше по хронометражу) и никогда
+    /// не сужает окно снизу.
+    static func widenedStarvedWindow(window: ClosedRange<Double>, lastActEnd: Double,
+                                     backward: Double = starvedWidenBackwardSeconds) -> ClosedRange<Double> {
+        let floor = max(0.0, lastActEnd)
+        let lower = min(window.lowerBound, max(window.lowerBound - backward, floor))
+        return lower...window.upperBound
+    }
+
+    /// D1: доборка недобранного акта. Порядок склейки задаёт валидатор (правило 6 держит
+    /// финал последним), поэтому новые сегменты сортируются хронологически только между
+    /// собой и встают ПЕРЕД финалом акта. Строка деградации возвращается всегда, в том
+    /// числе при нуле добавленных сегментов — замеренный голодный акт IV молчал именно там.
+    static func applyTopUp(into segments: [TimeSegment], additions: [TimeSegment],
+                           actType: LongformActType, starved: Bool, deficitPercent: Int,
+                           widenedLowerBound: Double) -> (segments: [TimeSegment], notice: String) {
+        var accepted: [TimeSegment] = []
+        for addition in additions.sorted(by: Self.isEarlier)
+        where !Self.overlaps(addition, with: segments + accepted,
+                             buffer: EssayActCompositionService.overlapBufferSeconds) {
+            accepted.append(addition)
+        }
+        let merged: [TimeSegment]
+        if accepted.isEmpty {
+            merged = segments
+        } else if let finale = segments.last {
+            merged = Array(segments.dropLast()) + accepted + [finale]
+        } else {
+            merged = accepted
+        }
+        let head = "composeArc \(actType.rawValue)"
+        let notice = starved
+            ? "\(head): акт недобран \(deficitPercent)% — добор расширен назад до \(Int(widenedLowerBound))с, добавлено \(accepted.count) сегм."
+            : "\(head): недобор \(deficitPercent)% — эвристикой добавлено \(accepted.count) сегм."
+        return (merged, notice)
+    }
+
+    /// Детерминизм: при равных стартах порядок решают концы сегментов.
+    private static func isEarlier(_ left: TimeSegment, _ right: TimeSegment) -> Bool {
+        if left.start != right.start { return left.start < right.start }
+        return left.end < right.end
+    }
+
+    /// D6: пустое меню на разреженном окне обязано быть видно и когда перестроенное назад
+    /// меню тоже пусто, и когда расширять некуда (обе ветки раньше молчали).
+    static func emptyMenuNotice(actType: LongformActType, window: ClosedRange<Double>,
+                                widened: ClosedRange<Double>?, candidates: Int) -> String {
+        let head = "composeArc \(actType.rawValue): меню пустое в окне \(Int(window.lowerBound))–\(Int(window.upperBound))с"
+        guard let widened, widened != window else {
+            return "\(head) — назад расширить некуда, кандидатов \(candidates)"
+        }
+        return "\(head) — перестроено на расширенном назад \(Int(widened.lowerBound))–\(Int(widened.upperBound))с, кандидатов тоже \(candidates)"
+    }
+
+    /// D17: механический якорь финала — последние кадры плёнки, которые скорер по диалогам
+    /// достать не может (минимальная длина сцены + гейт завершённой мысли). Каждый отказ
+    /// обязан быть виден в логе: безмолвная деградация запрещена.
+    static func wordlessEndingClip(filmDuration: Double, transcriptSegments: [TranscriptSegment],
+                                   coveredUntil: Double, reservedBy: [TimeSegment])
+        -> (clip: TimeSegment, wordless: Bool)? {
+        guard filmDuration > Self.wordlessTailMargin else {
+            Self.logger.notice("финальный якорь не взят: хронометраж плёнки \(Int(filmDuration), privacy: .public)с ≤ отступа от титров \(Int(Self.wordlessTailMargin), privacy: .public)с")
+            return nil
+        }
+        guard coveredUntil < filmDuration * Self.filmEndReachedFraction else {
+            Self.logger.notice("финальный якорь не взят: акт IV уже дошёл до \(Int((coveredUntil / filmDuration * 100).rounded()), privacy: .public)% плёнки (порог \(Int(Self.filmEndReachedFraction * 100), privacy: .public)%)")
+            return nil
+        }
+        let end = filmDuration - Self.wordlessTailMargin
+        let duration = min(Self.wordlessClipMaxDuration, max(0.0, end - coveredUntil))
+        guard duration >= Self.wordlessClipMinDuration else {
+            Self.logger.notice("финальный якорь не взят: от \(Int(coveredUntil), privacy: .public)с до \(Int(end), privacy: .public)с остаётся \(Int(duration), privacy: .public)с < минимума \(Int(Self.wordlessClipMinDuration), privacy: .public)с")
+            return nil
+        }
+        let clip = TimeSegment(start: end - duration, end: end)
+        guard !Self.overlaps(clip, with: reservedBy,
+                             buffer: EssayActCompositionService.overlapBufferSeconds) else {
+            Self.logger.notice("финальный якорь не взят: \(Int(clip.start), privacy: .public)–\(Int(clip.end), privacy: .public)с пересекается с занятным в буфере \(Int(EssayActCompositionService.overlapBufferSeconds), privacy: .public)с")
+            return nil
+        }
+
+        let inside = transcriptSegments.filter { $0.end > clip.start && $0.start < clip.end }
+        let words = inside.reduce(0) { total, segment in
+            total + (segment.words.count > 0
+                     ? segment.words.count
+                     : segment.text.split(whereSeparator: { $0.isWhitespace }).count)
+        }
+        let density = clip.duration > 0 ? Double(words) / clip.duration : 0.0
+        let suspicious = inside.filter { TranscriptSuspicion.isSuspicious($0) }
+        if density >= Self.wordlessDensityThreshold, !suspicious.isEmpty {
+            Self.logger.notice("финал не взят: хвост плёнки — мусор распознавания (\(suspicious.count, privacy: .public) подозрительных сегментов из \(inside.count, privacy: .public), плотность \(String(format: "%.2f", density), privacy: .public) сл/с)")
+            return nil
+        }
+        let wordless = density < Self.wordlessDensityThreshold
+        if !wordless {
+            Self.logger.notice("финальный якорь взят с речью: \(inside.count, privacy: .public) сегм., плотность \(String(format: "%.2f", density), privacy: .public) сл/с, подозрительных 0 — субтитры остаются")
+        }
+        return (clip, wordless)
     }
 
     // MARK: - Приватная механика
@@ -291,16 +505,6 @@ struct EssayDirectorService: Sendable {
             renumbered.id = index + 1
             return renumbered
         }
-    }
-
-    /// Мерж эвристической докидки в LLM-сегменты акта через тот же дедуп 25с.
-    private static func mergeWithoutOverlaps(into segments: [TimeSegment], additions: [TimeSegment]) -> [TimeSegment] {
-        var result = segments
-        for addition in additions
-        where !overlaps(addition, with: result, buffer: EssayActCompositionService.overlapBufferSeconds) {
-            result.append(addition)
-        }
-        return result
     }
 
     private static func actReserve(candidates: [SceneCandidate], actSegments: [TimeSegment],

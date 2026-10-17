@@ -1,6 +1,8 @@
 import Foundation
 
 /// Реализация 4-актного режиссера длинных кинематографических видео Shortcast Cinema
+/// Логи деградаций текстов акты не печатают отсюда: финальный писатель — пост-монтажная
+/// стадия заземления, она и выдаёт единственную notice.
 final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
 
     func buildArc(
@@ -8,7 +10,6 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         concept: ThematicConcept,
         movieTitle: String,
         targetDuration: Double = 780.0,
-        llmActs: [LongformActDescriptor]? = nil,
         cultMoments: [CultMoment] = []
     ) async throws -> LongformNarrativeArc {
         // Пол 480с (8 мин) гарантирует минимальный хронометраж эссе, потолок 900с (15 мин) сдерживает перебор
@@ -21,7 +22,6 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                 movieTitle: movieTitle,
                 concept: concept,
                 targetDuration: clampedTarget,
-                llmActs: llmActs,
                 cultMoments: cultMoments
             )
         }
@@ -139,34 +139,22 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             usedRanges.append(candidate.clip)
         }
 
-        let descriptors = Self.resolveActDescriptors(llmActs: llmActs, concept: concept, movieTitle: movieTitle)
-
-        let acts = [
-            LongformAct(
-                type: .hook,
-                title: descriptors[0].title,
-                dramaticBeat: descriptors[0].beat,
-                segments: act1Segs
-            ),
-            LongformAct(
-                type: .downfall,
-                title: descriptors[1].title,
-                dramaticBeat: descriptors[1].beat,
-                segments: act2Segs
-            ),
-            LongformAct(
-                type: .struggle,
-                title: descriptors[2].title,
-                dramaticBeat: descriptors[2].beat,
-                segments: act3Segs
-            ),
-            LongformAct(
-                type: .catharsis,
-                title: descriptors[3].title,
-                dramaticBeat: descriptors[3].beat,
-                segments: act4Segments
-            )
+        // Названия/задачи строятся по РЕАЛЬНО отобранным сценам, поэтому акты сначала
+        // собираются без текстов и только потом получают честные дескрипторы
+        let montageActs = [
+            LongformAct(type: .hook, title: "", dramaticBeat: "", segments: act1Segs),
+            LongformAct(type: .downfall, title: "", dramaticBeat: "", segments: act2Segs),
+            LongformAct(type: .struggle, title: "", dramaticBeat: "", segments: act3Segs),
+            LongformAct(type: .catharsis, title: "", dramaticBeat: "", segments: act4Segments)
         ]
+        let descriptors = Self.honestActDescriptors(acts: montageActs, transcript: transcript,
+                                                    wordlessSpans: terminalCandidates.map(\.clip))
+
+        var acts = montageActs
+        for index in acts.indices where index < descriptors.count {
+            acts[index].title = descriptors[index].title
+            acts[index].dramaticBeat = descriptors[index].beat
+        }
 
         return LongformNarrativeArc(
             movieTitle: movieTitle,
@@ -311,7 +299,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             return [TimeSegment(start: start, end: start + targetDuration)]
         }
 
-        let thematicKeywords = extractThematicKeywords(for: concept)
+        let thematicKeywords = Self.extractThematicKeywords(for: concept)
         let dramaticKeywords = actDramaticKeywords(for: actType)
         let coreWord = concept.word.lowercased()
         let cultStems = cultQuoteStems(for: cultMoments)
@@ -780,7 +768,9 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         return TimeSegment(start: range.end - clipLength, end: range.end)
     }
 
-    private func extractThematicKeywords(for concept: ThematicConcept) -> [String] {
+    /// Лексемы темы для скоринга сегментов; публичный статик — тот же словарь нужен
+    /// фолбэк-скану интро-реплики (EssayTextGroundingService)
+    public static func extractThematicKeywords(for concept: ThematicConcept) -> [String] {
         var keywords: Set<String> = []
         let wordLower = concept.word.lowercased()
         keywords.insert(wordLower)
@@ -833,135 +823,68 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         }
     }
 
-    /// Отдаёт предпочтение LLM-названиям актов, если они валидны (4 акта в каноническом порядке с непустыми названиями),
-    /// иначе использует адаптивные шаблонные дескрипторы (фолбэк при недоступности LLM).
-    /// Публично для EssayDirectorService; buildArc собирает арку через этот же метод.
-    public static func resolveActDescriptors(
-        llmActs: [LongformActDescriptor]?,
-        concept: ThematicConcept,
-        movieTitle: String
+    /// Названия и биты выводятся из РЕАЛЬНО отобранных сцен: прежний фолбэк был таблицей
+    /// заранее написанной прозы под конкретные фильмы, теперь название = тип акта,
+    /// задача = первое предложение реальной реплики акта.
+    /// Без монтажа (`acts` пустые) писать бит нечем, и это НОРМА, а не деградация: пустая
+    /// строка и НОЛЬ логов — описывать ещё не смонтированные сцены нечем.
+    /// Метод чистый: notice о заглушках печатает только тот, кто отдаёт тексты на экран
+    /// (`EssayTextGroundingService.apply` в ветке деградации), иначе каждое здоровое эссе
+    /// получало ложную строку «взят честный фолбэк» рядом с реальным логом заземления.
+    static func honestActDescriptors(
+        acts: [LongformAct],
+        transcript: Transcript,
+        wordlessSpans: [TimeSegment] = []
     ) -> [(title: String, beat: String)] {
-        let canonicalOrder: [LongformActType] = [.hook, .downfall, .struggle, .catharsis]
-        if let llmActs, llmActs.count == canonicalOrder.count,
-           zip(llmActs, canonicalOrder).allSatisfy({ pair in pair.0.type == pair.1 }),
-           llmActs.allSatisfy({ !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-            return llmActs.map { (title: $0.title, beat: $0.beat) }
+        guard acts.contains(where: { !$0.segments.isEmpty }) else {
+            return LongformActType.allCases.map { (title: $0.rawValue, beat: "") }
         }
-        // Адаптивный фолбэк намеренно остаётся нетронутым приватным instance-методом:
-        // класс не имеет хранимого состояния, временный инстанс безвреден
-        return LongformNarrativeDirector().adaptiveActDescriptors(for: concept, movieTitle: movieTitle)
+
+        return LongformActType.allCases.enumerated().map { index, fallbackType -> (title: String, beat: String) in
+            let act = index < acts.count ? acts[index] : nil
+            let actType = act?.type ?? fallbackType
+            // Первая СЛЫШИМАЯ реплика акта: строка из безмолвного окна, которое зритель не
+            // видел, честным битом не считается — она ровно тем и страшна, что правдива о фильме.
+            var material = ""
+            for segment in (act?.segments ?? []) where material.isEmpty {
+                for range in EssayTextGroundingService.audibleRanges(of: segment, wordlessSpans: wordlessSpans) {
+                    let line = transcript.slice(start: range.lowerBound, end: range.upperBound).trimmed
+                    if !line.isEmpty { material = line; break }
+                }
+            }
+            guard let sentence = firstSentence(of: material) else {
+                return (title: actType.rawValue, beat: silentActBeat)
+            }
+            return (title: actType.rawValue, beat: sentence)
+        }
     }
 
-    /// Адаптивные драматургические названия и задачи актов под тему и конкретный фильм в стиле @prrodan
-    private func adaptiveActDescriptors(
-        for concept: ThematicConcept,
-        movieTitle: String
-    ) -> [(title: String, beat: String)] {
-        let w = concept.word.lowercased()
-        let t = movieTitle.lowercased()
+    /// Заглушка акта без реплики в первом сегменте (безмолвный финал)
+    static let silentActBeat = "(визуальный финал без реплик)"
 
-        // 1. «В погоне за счастьем» / The Pursuit of Happyness / Тема счастья и борьбы с нищетой
-        if t.contains("погоне за счастьем") || t.contains("pursuit of happyness") || w.contains("счасть") || w.contains("бедность") || w.contains("надежд") {
-            return [
-                ("Точка слома и долги", "Когда реальность отбирает всё, кроме отцовской ответственности за сына."),
-                ("Ночлег в метро", "Дно отчаяния: закрытая дверь туалета и страх перед неизвестным завтра."),
-                ("Бег наперегонки с судьбой", "Единственный шанс среди сотен тех, кто не верит в тебя."),
-                ("Та самая часть жизни — Счастье", "Катарсис: слезы среди аплодирующей толпы и победа над безнадежностью.")
-            ]
+    /// Сколько честных битов остались заглушками — числа для единственной notice деградации
+    static func unvoicedActCount(_ descriptors: [(title: String, beat: String)]) -> Int {
+        descriptors.filter { $0.beat == silentActBeat }.count
+    }
+
+    /// Первое предложение строки транскрипта не длиннее 140 символов; nil, если реплики нет
+    private static func firstSentence(of text: String) -> String? {
+        let clean = text.trimmed
+        guard !clean.isEmpty else { return nil }
+        var end = clean.endIndex
+        for index in clean.indices {
+            let char = clean[index]
+            if char == "." || char == "!" || char == "?" || char == "…" {
+                let next = clean.index(after: index)
+                if next == clean.endIndex || clean[next].isWhitespace {
+                    end = next
+                    break
+                }
+            }
         }
-        // 2. «Бойцовский клуб» / Fight Club / Тема контроля, бунта и эго
-        else if t.contains("бойцовский клуб") || t.contains("fight club") || w.contains("контрол") || w.contains("свобод") || w.contains("бунт") {
-            return [
-                ("Иллюзия комфорта", "Вещи, которыми ты владеешь, начинают владеть тобой."),
-                ("Пробуждение зверя", "Боль как единственный способ почувствовать себя по-настоящему живым."),
-                ("Проект «Разгром»", "Когда освобождение превращается в новый культ и пожирает создателя."),
-                ("Мы встретились в странный период", "Катарсис: разрушение небоскрёбов и освобождение через падение иллюзий.")
-            ]
-        }
-        // 3. «Крестный отец» / The Godfather / Тема семьи, долга и власти
-        else if t.contains("крестный отец") || t.contains("крёстный отец") || t.contains("godfather") || w.contains("семь") || w.contains("долг") || w.contains("честь") {
-            return [
-                ("Сын своего отца", "Отказ от чужого пути и наивная надежда остаться чистым."),
-                ("Неизбежность выбора", "Выстрел в ресторане: рубеж, после которого возврата в прошлую жизнь нет."),
-                ("Защитить семью любой ценой", "Кровь за кровь: закон выживания в мире, где жалость наказуема."),
-                ("Цена крещения", "Катарсис: абсолютная власть и ледяное одиночество за закрывающейся дверью кабинета.")
-            ]
-        }
-        // 4. «Интерстеллар» / Interstellar / Тема времени, любви и самопожертвования
-        else if t.contains("интерстеллар") || t.contains("interstellar") || w.contains("космос") || w.contains("самопожертвован") {
-            return [
-                ("Пыль и обещание", "Оставить родной дом ради спасения тех, кого любишь больше собственной жизни."),
-                ("Беспощадность времени", "Каждый час на этой планете — семь потерянных лет на Земле."),
-                ("На краю горизонта событий", "Одиночество в бесконечности: когда расчеты дают сбой перед человеческим фактором."),
-                ("Сквозь измерения", "Катарсис: любовь — единственная сила, способная преодолеть гравитацию и время.")
-            ]
-        }
-        // 5. «Одержимость» / Whiplash / Тема перфекционизма и величия
-        else if t.contains("одержимост") || t.contains("whiplash") || w.contains("величи") || w.contains("перфекционизм") {
-            return [
-                ("Жертва ради величия", "Второй Чарли Паркер не рождается без предельного психологического давления."),
-                ("Кровь на барабанах", "Стертые в кровь пальцы: когда стремление к идеалу становится безумием."),
-                ("Разбитый инструмент", "Авария, сломанная мечта и пустота жизни без сцены."),
-                ("Финальное соло Caravan", "Катарсис: кивок дирижера и рождение абсолютного чудовища джаза.")
-            ]
-        }
-        // 6. «Джокер» / «Темный рыцарь» / Тема хаоса, безумия и отверженности
-        else if t.contains("джокер") || t.contains("joker") || t.contains("темный рыцарь") || t.contains("dark knight") || w.contains("безуми") || w.contains("хаос") {
-            return [
-                ("Невидимый человек", "Мир, который не замечает твоей боли, пока ты не начинаешь кричать."),
-                ("Танец на ступенях", "Сброшенная маска: первый шаг к принятию внутреннего хаоса."),
-                ("Экзамен человечности", "Когда общество заставляют посмотреть в собственное отражение."),
-                ("Улыбка кровью", "Катарсис: город встречает того, кого сам же и породил.")
-            ]
-        }
-        // 7. «Револьвер» / Revolver / Иллюзия, эго, самообман
-        else if w.contains("иллюзи") || w.contains("эго") || w.contains("обман") || t.contains("револьвер") || t.contains("revolver") {
-            return [
-                ("Шахматная партия", "Правила игры, в которой ты думаешь, что контролируешь ситуацию."),
-                ("Голос, которому ты веришь", "Разрушение уверенности: главный враг говорит твоим собственным голосом."),
-                ("Смерть своего эго", "Предел страха: признать ложь и встретиться лицом к лицу с истинным врагом."),
-                ("Кто дёргает за ниточки", "Катарсис: освобождение от власти иллюзии и победа над собой.")
-            ]
-        }
-        // 8. Алчность, богатство, деньги и власть
-        else if w.contains("деньг") || w.contains("успех") || w.contains("жадност") || w.contains("власт") {
-            return [
-                ("Правила игры", "Открывающий конфликт: цена влияния и первый крупный куш."),
-                ("Голод без насыщения", "Разрушение внутренних принципов и растущие с каждым днем аппетиты."),
-                ("Точка невозврата", "Пик давления: момент, когда выстроенная система начинает пожирать тебя самого."),
-                ("Пустота на вершине", "Катарсис: что остаётся, когда всё куплено, но ничто не способно спасти.")
-            ]
-        }
-        // 9. Дисциплина, характер, терпение и сила воли
-        else if w.contains("дисциплин") || w.contains("терпен") || w.contains("характер") || w.contains("вол") || w.contains("сил") {
-            return [
-                ("Вызов и амбиция", "Исходная точка: готовность пойти дальше, чем согласны пойти другие."),
-                ("Кровь и сомнения", "Падение: когда кажется, что все колоссальные усилия были потрачены впустую."),
-                ("Предел прочности", "Кульминация борьбы: способность терпеть боль и продолжать двигаться вперед."),
-                ("Триумф характера", "Катарсис: победа не над соперниками или обстоятельствами, а над собственной слабостью.")
-            ]
-        }
-        // 10. Одиночество, страх, пустота и экзистенциальный кризис
-        else if w.contains("одиночеств") || w.contains("пустот") || w.contains("страх") || w.contains("груст") || t.contains("сопрано") || t.contains("soprano") {
-            return [
-                ("Тяжесть фасада", "Внешняя несокрушимость и глубокая внутренняя трещина, которую никто не видит."),
-                ("Круг сужается", "Одиночество среди людей: потеря доверия и страх совершить непоправимую ошибку."),
-                ("Один на один с тьмой", "Пик экзистенциального кризиса: от чего не способны защитить статус и влияние."),
-                ("Момент тишины", "Катарсис: осознание горькой правды о себе, когда отброшено всё наносное.")
-            ]
-        }
-        // 11. Универсальный адаптивный генератор под фильм и тему
-        else {
-            let cleanWord = concept.word.trimmingCharacters(in: .whitespacesAndNewlines).capitalized
-            let cleanMovie = movieTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            let movieContext = cleanMovie.isEmpty ? "" : " в «\(cleanMovie)»"
-            return [
-                ("Зарождение «\(cleanWord)»", "Открывающий вызов и первый шаг навстречу неизвестности\(movieContext)."),
-                ("Испытание сомнением", "Кризис и неизбежное столкновение с суровой реальностью."),
-                ("Точка слома", "Борьба на пределе человеческих сил вопреки всем обстоятельствам."),
-                ("Катарсис: Правда о себе", "Обретение подлинного смысла «\(cleanWord)» и истинной цены пройденного пути.")
-            ]
-        }
+        let sentence = String(clean[clean.startIndex..<end]).trimmed
+        guard !sentence.isEmpty else { return nil }
+        return sentence.count > 140 ? String(sentence.prefix(140)) : sentence
     }
 
     /// Синтетическая арка при отсутствии детального транскрипта
@@ -969,7 +892,6 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         movieTitle: String,
         concept: ThematicConcept,
         targetDuration: Double,
-        llmActs: [LongformActDescriptor]? = nil,
         cultMoments: [CultMoment] = []
     ) -> LongformNarrativeArc {
         let durAct1 = targetDuration * 0.12
@@ -977,7 +899,9 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         let durAct3 = targetDuration * 0.35
         let durAct4 = targetDuration * 0.20
 
-        let descriptors = Self.resolveActDescriptors(llmActs: llmActs, concept: concept, movieTitle: movieTitle)
+        // Монтаж отсутствует → описывать сцены нечем, биты пустые (контракт honestActDescriptors)
+        let descriptors = Self.honestActDescriptors(acts: [],
+                                                   transcript: Transcript(segments: [], language: nil))
 
         var currentStart = 0.0
         let act1 = LongformAct(

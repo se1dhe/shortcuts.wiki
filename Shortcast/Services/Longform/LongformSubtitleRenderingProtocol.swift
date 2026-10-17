@@ -40,6 +40,19 @@ protocol LongformSubtitleRenderingProtocol: Sendable {
         movieTitle: String
     ) async -> CALayer
 
+    /// `introQuote` — реплика, подтверждённая поиском по транскрипту (arc.introQuote);
+    /// nil — на карточке показывается тезис эссе без кавычек
+    func makeOverlayLayer(
+        renderSize: CGSize,
+        concept: ThematicConcept,
+        timedPhrases: [TimedSubtitlePhrase],
+        acts: [LongformAct],
+        actStartTimes: [Double],
+        totalDuration: Double,
+        movieTitle: String,
+        introQuote: String?
+    ) async -> CALayer
+
     /// Генерирует статический кадр для SwiftUI превью в фирменном стиле Shortcast
     func renderPreviewImage(
         renderSize: CGSize,
@@ -49,6 +62,28 @@ protocol LongformSubtitleRenderingProtocol: Sendable {
 }
 
 extension LongformSubtitleRenderingProtocol {
+    /// Конформер без собственной интро-строки деградирует до прежней карточки (тезис темы)
+    func makeOverlayLayer(
+        renderSize: CGSize,
+        concept: ThematicConcept,
+        timedPhrases: [TimedSubtitlePhrase],
+        acts: [LongformAct],
+        actStartTimes: [Double],
+        totalDuration: Double,
+        movieTitle: String,
+        introQuote: String?
+    ) async -> CALayer {
+        await makeOverlayLayer(
+            renderSize: renderSize,
+            concept: concept,
+            timedPhrases: timedPhrases,
+            acts: acts,
+            actStartTimes: actStartTimes,
+            totalDuration: totalDuration,
+            movieTitle: movieTitle
+        )
+    }
+
     func makeOverlayLayer(
         renderSize: CGSize,
         concept: ThematicConcept,

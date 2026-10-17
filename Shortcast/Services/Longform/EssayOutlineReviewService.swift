@@ -12,6 +12,11 @@ struct EssayOutlineReviewService: Sendable {
     static let acceptThreshold = 7.0          // rating < 7 → пробуем применить правки
     static let maxReservePerAct = 5
     static let maxFixesPerRound = 5
+    /// D16: симметрия с swap — drop обязан оставлять акт в 80–110% бюджета, а эссе не
+    /// сжимать ниже 85% исходного (в прогоне «Идентичность» критик съел 29% монтажа).
+    static let actBudgetFloor = 0.80
+    static let actBudgetCeiling = 1.10
+    static let essayFloor = 0.85
 
     private static let logger = Logger(subsystem: "app.shortcast", category: "EssayOutlineReview")
     private static let maxAttempts = 3
@@ -189,8 +194,14 @@ struct EssayOutlineReviewService: Sendable {
     /// и пропускаются; применено 0 → nil (перерендер не нужен). `actBudgets` — фактические
     /// бюджеты композиции (report.actBudgets с терминальным резервом акта 4); по умолчанию —
     /// канонические 780×ratio, что сохраняет совместимость с 3-аргументным вызовом из wiring.
+    /// D16: обе правки, меняющие хронометраж, сверяются с одним и тем же коридором — swap не должен
+    /// быть единственной защищённой операцией (drop в прогоне «Идентичность» съел 29% эссе).
+    /// `transcript` — трассa перепроверки текстов: биты и интро подтверждены по монтажу ДО ревью,
+    /// а `textsGrounded` заставляет перерендер пропустить стадию заземления. Без него (легаси-вызовы)
+    /// тексты остаются как есть.
     static func applyFixes(_ fixes: [OutlineFix], to arc: LongformNarrativeArc,
-                           outline: EssayOutlineModel, actBudgets: [Double]? = nil) -> LongformNarrativeArc? {
+                           outline: EssayOutlineModel, actBudgets: [Double]? = nil,
+                           transcript: Transcript? = nil) -> LongformNarrativeArc? {
         guard !fixes.isEmpty else { return nil }
         let budgets = actBudgets ?? [LongformActType.hook, .downfall, .struggle, .catharsis]
             .map { canonicalEssayTarget * $0.targetDurationRatio }
@@ -214,6 +225,10 @@ struct EssayOutlineReviewService: Sendable {
 
         var applied = 0
         var usedReserveIDs = Set<String>()
+        // Пол эссе считается от ИСХОДНОГО хронометража и обновляется каждой применённой
+        // правкой, меняющей хронометраж (drop — минус, swap — дельта резерва)
+        let originalEssayDuration = arc.totalDuration
+        var essayDuration = originalEssayDuration
 
         for fix in fixes {
             if applied >= maxFixesPerRound { break }
@@ -241,7 +256,29 @@ struct EssayOutlineReviewService: Sendable {
                     loggerReject(fix, "акт не может остаться без сцен")
                     continue
                 }
+                guard ref.actIndex < budgets.count else {
+                    loggerReject(fix, "бюджет акта не задан")
+                    continue
+                }
+                // D16: акт не имеет права оставаться без сцен ИЛИ голодать — терминальные
+                // клипы в сравнение не входят (бюджет акта 4 уже урезан под них, паритет swap)
+                let droppedDuration = slots[ref.actIndex][slotIndex].segment.duration
+                let actTotal = slots[ref.actIndex]
+                    .filter { !$0.isTerminal }
+                    .reduce(0.0) { $0 + $1.segment.duration }
+                let newActTotal = actTotal - droppedDuration
+                let newEssayTotal = essayDuration - droppedDuration
+                let actPercent = budgets[ref.actIndex] > 0
+                    ? newActTotal / budgets[ref.actIndex] * 100.0 : 0.0
+                let essayPercent = originalEssayDuration > 0
+                    ? newEssayTotal / originalEssayDuration * 100.0 : 0.0
+                guard newActTotal >= budgets[ref.actIndex] * actBudgetFloor,
+                      newEssayTotal >= originalEssayDuration * essayFloor else {
+                    loggerReject(fix, "drop выводит акт ниже 80% бюджета или эссе ниже 85% — акт \(romanNumeral(ref.actIndex)): \(Int(actPercent.rounded()))%, эссе: \(Int(essayPercent.rounded()))%")
+                    continue
+                }
                 slots[ref.actIndex].remove(at: slotIndex)
+                essayDuration = newEssayTotal
                 applied += 1
 
             case .reorder:
@@ -325,8 +362,8 @@ struct EssayOutlineReviewService: Sendable {
                     - oldSegment.duration
                     + newSegment.duration
                 guard actIndex < budgets.count,
-                      newTotal >= budgets[actIndex] * 0.8,
-                      newTotal <= budgets[actIndex] * 1.1
+                      newTotal >= budgets[actIndex] * actBudgetFloor,
+                      newTotal <= budgets[actIndex] * actBudgetCeiling
                 else {
                     loggerReject(fix, "бюджет акта выходит за 80–110%")
                     continue
@@ -334,25 +371,39 @@ struct EssayOutlineReviewService: Sendable {
                 slots[actIndex][slotIndex] = Slot(
                     originalIndex: nil, segment: newSegment, isTerminal: false)
                 usedReserveIDs.insert(inID)
+                essayDuration += newSegment.duration - oldSegment.duration
                 applied += 1
             }
         }
 
         guard applied > 0 else { return nil }
-        Self.logger.notice("applyFixes: применено \(applied) из \(fixes.count) правок")
+        Self.logger.notice("applyFixes: применено \(applied, privacy: .public) из \(fixes.count, privacy: .public) правок")
         var acts = arc.acts
         for actIndex in acts.indices {
             guard actIndex < slots.count else { continue }
             acts[actIndex].segments = slots[actIndex].map(\.segment)
         }
-        return LongformNarrativeArc(
+        var rebuilt = LongformNarrativeArc(
             id: arc.id,
             movieTitle: arc.movieTitle,
             concept: arc.concept,
             acts: acts,
             summary: arc.summary,
             mood: arc.mood,
-            cultMoments: arc.cultMoments)
+            cultMoments: arc.cultMoments,
+            // Терминальные клипы не дропаются и не свапаются, поэтому безмолвные интервалы
+            // и заземлённые тексты переживают правки без изменений — потеряв их, перерендер
+            // снова сжёг бы субтитры поверх финального кадра и переписал тексты актов.
+            introQuote: arc.introQuote,
+            wordlessSpans: arc.wordlessSpans,
+            textsGrounded: arc.textsGrounded)
+        // Цитата и биты были подтверждены по монтажу ДО ревью, а textsGrounded заставляет
+        // перерендер пропустить стадию заземления — перепроверяем по новым сегментам здесь.
+        // Без транскрипта (легаси-вызовы) механическая перепроверка невозможна.
+        if let transcript {
+            rebuilt = EssayTextGroundingService.recheckTexts(afterMutation: rebuilt, transcript: transcript)
+        }
+        return rebuilt
     }
 
     /// Слот сцены акта для applyFixes: исходный индекс сегмента (nil у внесённых свапом —
@@ -457,14 +508,14 @@ struct EssayOutlineReviewService: Sendable {
                 Self.logger.warning("review stream FAILED: \(String(describing: type(of: error)), privacy: .public) — \(error.localizedDescription, privacy: .public)")
                 return nil
             }
-            Self.logger.notice("review output (attempt \(attempt), \(raw.count) chars)")
+            Self.logger.notice("review output (attempt \(attempt, privacy: .public), \(raw.count, privacy: .public) chars)")
 
             if let review = Self.parseReview(from: raw) {
-                Self.logger.notice("review: rating \(review.rating), правок предложено \(review.fixes.count)")
+                Self.logger.notice("review: rating \(review.rating, privacy: .public), правок предложено \(review.fixes.count, privacy: .public)")
                 return review
             }
         }
-        Self.logger.notice("review: все \(Self.maxAttempts) попытки дали невалидный JSON — эссе остаётся без правок")
+        Self.logger.notice("review: все \(Self.maxAttempts, privacy: .public) попытки дали невалидный JSON — эссе остаётся без правок")
         return nil
     }
 }

@@ -107,7 +107,7 @@ struct GenreThematicTaxonomy {
             return [
                 ThematicConcept(word: "Власть", tagline: "Каждое завоёванное преимущество увеличивает тяжесть расплаты.", philosophicalPremise: "Власть — это не возможность командовать. Это готовность нести последствия каждого приказа.", suggestedTitle: "Цена того, чтобы быть во главе.", accentColorHex: "#E50914"),
                 ThematicConcept(word: "Лояльность", tagline: "В этом мире предательство — не вопрос морали, а вопрос времени.", philosophicalPremise: "Единственная валюта, которая имеет значение — это верность. И она не имеет цены, пока не будет куплена.", suggestedTitle: "Почему верность дороже любых денег.", accentColorHex: "#F5D020"),
-                ThematicConcept(word: "Эго", tagline: "Твой главный враг прячется там, где ты меньше всего будешь его искать.", philosophicalPremise: "Единственный способ освободиться — признать, что твой враг — это не другие люди, а ты сам.", suggestedTitle: "Этот фильм уничтожит твою гордость.", accentColorHex: "#F5D020"),
+                ThematicConcept(word: "Эго", tagline: "Человек громче всего спорит с тем, в чём уже проиграл себе.", philosophicalPremise: "Единственный способ освободиться — признать, что твой враг — это не другие люди, а ты сам.", suggestedTitle: "Этот фильм уничтожит твою гордость.", accentColorHex: "#F5D020"),
                 ThematicConcept(word: "Обман", tagline: "Единственный способ стать умнее — играть с более умным противником.", philosophicalPremise: "Мастерство обмана — не ложь. Это умение показать противнику ровно то, что он хочет увидеть.", suggestedTitle: "Ты проиграешь, если не поймёшь эту разводку.", accentColorHex: "#F5D020"),
                 ThematicConcept(word: "Расплата", tagline: "Рано или поздно за каждый шаг приходится платить.", philosophicalPremise: "В мире преступлений нет бесплатных ходов. Каждый выигрыш — это аванс на будущую расплату.", suggestedTitle: "Этот фильм покажет тебе, сколько стоит каждый грязный доллар.", accentColorHex: "#E50914")
             ]
@@ -197,13 +197,10 @@ struct GenreThematicTaxonomy {
 
     // MARK: - Адаптивный синтез
 
-    /// Синтезирует адаптивные темы для конкретного фильма, комбинируя жанровую матрицу
-    /// с контекстом фильма. Гарантирует 100% адаптивность даже без LLM.
-    static func synthesizeAdaptiveConcepts(
-        movieTitle: String,
-        genres: [String],
-        overview: String?
-    ) -> [ThematicConcept] {
+    /// Синтезирует адаптивные темы для конкретного фильма: доминирующий жанровый кластер
+    /// плюс 1-2 темы из вторичного. `movieTitle`/`overview` из сигнатуры ушли — матрица
+    /// описывает жанры, а не фильм, и проза о конкретном фильме здесь появилась бы случайно.
+    static func synthesizeAdaptiveConcepts(genres: [String]) -> [ThematicConcept] {
         let cluster = detectCluster(from: genres)
         var result = concepts(for: cluster)
 

@@ -246,7 +246,7 @@ struct EssayActCompositionServiceTests {
         #expect(resultFar?.segments.count == 2)
     }
 
-    @Test("validate: переполнение > 100% — снос с конца порядка LLM")
+    @Test("validate: переполнение > 105% — снос с конца порядка LLM")
     func validateOverfillDropsFromEnd() {
         let candidates = [candidate(1, 100, 160), candidate(2, 300, 360)]
         let result = EssayActCompositionService.validate(
@@ -260,6 +260,62 @@ struct EssayActCompositionServiceTests {
         #expect(EssayActCompositionService.validate(
             selection: ActCompositionSelection(orderedSceneIDs: [1], cultMomentIDs: [], tagline: nil),
             candidates: huge, cultMoments: [], budget: 100, actType: .struggle) == nil)
+    }
+
+    @Test("validate: 100–105% бюджета легальны, > 105% сносится с конца (D8)")
+    func validateOverfillUsesCeiling() {
+        // дискретные футажи 60+45 = ровно 105% бюджета 100: переполнения нет, оба выживают
+        let atCeiling = EssayActCompositionService.validate(
+            selection: ActCompositionSelection(orderedSceneIDs: [1, 2], cultMomentIDs: [], tagline: nil),
+            candidates: [candidate(1, 100, 160), candidate(2, 300, 345)],
+            cultMoments: [], budget: 100, actType: .struggle)
+        #expect(atCeiling?.segments ==
+                [TimeSegment(start: 100, end: 160), TimeSegment(start: 300, end: 345)])
+        #expect(abs((atCeiling?.filledPercent ?? 0) - 1.05) < 0.001)
+
+        // 125% — сносится последний в порядке LLM, а не все подряд
+        let over = EssayActCompositionService.validate(
+            selection: ActCompositionSelection(orderedSceneIDs: [1, 2, 3], cultMomentIDs: [], tagline: nil),
+            candidates: [candidate(1, 100, 160), candidate(2, 300, 345), candidate(3, 500, 520)],
+            cultMoments: [], budget: 100, actType: .struggle)
+        #expect(over?.segments ==
+                [TimeSegment(start: 100, end: 160), TimeSegment(start: 300, end: 345)])
+    }
+
+    @Test("validate: переполнение не снимает единственного носителя запрошенного K-флага (D8)")
+    func validateOverfillKeepsSoleCultCarrier() {
+        let candidates = [
+            candidate(1, 100, 160, score: 90),                          // незащищённый футаж
+            candidate(2, 300, 380, score: 10, cult: [0], isCult: true)   // единственный носитель K1
+        ]
+        let result = EssayActCompositionService.validate(
+            selection: ActCompositionSelection(orderedSceneIDs: [1, 2], cultMomentIDs: [1], tagline: nil),
+            candidates: candidates, cultMoments: [moment(310, 340)], budget: 100, actType: .downfall)
+        // 140% бюджета: сносится [1], культ-якорь, который явно попросила модель, остаётся
+        #expect(result?.segments == [TimeSegment(start: 300, end: 380)])
+        #expect(abs((result?.filledPercent ?? 0) - 0.8) < 0.001)
+    }
+
+    @Test("validate: перелёт остаётся, когда снимать нечего, — единственный носитель K цел (D8)")
+    func validateOverfillKeepsCarrierWhenNothingElseLeft() {
+        let candidates = [candidate(1, 100, 200, cult: [0], isCult: true)]
+        let result = EssayActCompositionService.validate(
+            selection: ActCompositionSelection(orderedSceneIDs: [1], cultMomentIDs: [1], tagline: nil),
+            candidates: candidates, cultMoments: [moment(120, 150)], budget: 50, actType: .downfall)
+        // 200% бюджета при потолке 105%: сносить нечего, поэтому культ-якорь, который
+        // явно попросила модель, выживает — акт перекормлен, но не обездолен
+        #expect(result?.segments == [TimeSegment(start: 100, end: 200)])
+        #expect(abs((result?.filledPercent ?? 0) - 2.0) < 0.001)
+    }
+
+    @Test("overfillNotice: одна строка деградации с числами перелёта и потолка (D8)")
+    func overfillNoticeCarriesItsNumbers() {
+        // protected приходит из Set — сортировка id обязательна, иначе строка разъезжается
+        let notice = EssayActCompositionService.overfillNotice(
+            total: 200, budget: 100, protectedIDs: [7, 3])
+        #expect(notice.contains("переполнение 200%"))
+        #expect(notice.contains("при потолке 105%"))
+        #expect(notice.contains("единственный носитель K [3,7] не снят"))
     }
 
     @Test("validate: недобор < 85% — докидка по score desc, пока не достигнут порог")
@@ -332,6 +388,103 @@ struct EssayActCompositionServiceTests {
         #expect(result?.tagline?.count == 60)
     }
 
+    // MARK: - Тэглайн акта (D9)
+
+    @Test("sanitizeTagline: копия слогана темы (целиком, переставленная, по кускам) → nil")
+    func sanitizeTaglineRejectsConceptCopy() {
+        let concept = "Ты играешь в игру"
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "Ты играешь в игру", conceptTagline: concept, taken: []) == nil)
+        // переставленные слова — тот же набор: Jaccard 1.0
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "В игру ты играешь", conceptTagline: concept, taken: []) == nil)
+        // по кускам: 3 совпадения из 5_union = 0.6 ≥ порога 0.5
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "Ты играешь в стол", conceptTagline: concept, taken: []) == nil)
+        // тэглайн, описывающий сцены акта, живёт
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "Стол помнит каждого игрока", conceptTagline: concept, taken: [])
+            == "Стол помнит каждого игрока")
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "Стол помнит каждого игрока", conceptTagline: nil, taken: [])
+            == "Стол помнит каждого игрока")
+    }
+
+    @Test("sanitizeTagline: дубль подзаголовка другого акта → nil")
+    func sanitizeTaglineRejectsCrossActDuplicate() {
+        let taken: Set<String> = ["Хроника одного падения"]
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "Хроника одного падения", conceptTagline: "Тег", taken: taken) == nil)
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "Хроника одного провала", conceptTagline: "Тег", taken: taken) == nil)
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "Дверь остаётся открытой", conceptTagline: "Тег", taken: taken)
+            == "Дверь остаётся открытой")
+    }
+
+    @Test("sanitizeTagline: кусок длинного слогана (Jaccard 0.4) отвергнут включением-подобием (D9)")
+    func sanitizeTaglineRejectsConceptFragment() {
+        let concept = "Свет гаснет, и игра заканчивается раньше, чем ты успеешь заметить"
+        // 4 слова акта все живут в 10-словном слогане: Jaccard 4/10 = 0.4 < порога 0.5,
+        // containment 4/min(4,10) = 1.0 ≥ 0.5 — без второй меры кусок проходил
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "Игра заканчивается раньше чем", conceptTagline: concept, taken: []) == nil)
+        // тот же кусок переставленными словами
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "Чем ты успеешь заметить", conceptTagline: concept, taken: []) == nil)
+        // своя строка, описывающая сцены акта: 0 совпадений — живёт
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "Пустой стол под снегом", conceptTagline: concept, taken: [])
+            == "Пустой стол под снегом")
+        // короткая копия подзаголовка соседнего акта — тоже включение (2/2), а не Jaccard (0.4)
+        #expect(EssayActCompositionService.sanitizeTagline(
+            "Игра заканчивается", conceptTagline: "Тег",
+            taken: ["Свет гаснет, и игра заканчивается"]) == nil)
+    }
+
+    @Test("sanitizeTagline: потолок 60 символов; пустое, пробелы и чистая пунктуация → nil")
+    func sanitizeTaglineCapsAndRejectsEmpty() {
+        #expect(EssayActCompositionService.sanitizeTagline(nil, conceptTagline: "Тег", taken: []) == nil)
+        #expect(EssayActCompositionService.sanitizeTagline("   ", conceptTagline: "Тег", taken: []) == nil)
+        #expect(EssayActCompositionService.sanitizeTagline("— … !", conceptTagline: "Тег", taken: []) == nil)
+        let capped = EssayActCompositionService.sanitizeTagline(
+            String(repeating: "т", count: 80), conceptTagline: "Тег", taken: [])
+        #expect(capped?.count == EssayActCompositionService.taglineMaximumCharacters)
+    }
+
+    @Test("validate: отвергнутый тэглайн не портит сцены; без новых параметров поведение прежнее")
+    func validateRejectsTaglineWithoutTouchingSegments() {
+        let candidates = [candidate(1, 100, 200)]
+        let copy = EssayActCompositionService.validate(
+            selection: ActCompositionSelection(orderedSceneIDs: [1], cultMomentIDs: [],
+                                               tagline: "Ты играешь в игру"),
+            candidates: candidates, cultMoments: [], budget: 1000, actType: .hook,
+            conceptTagline: "Ты играешь в игру")
+        #expect(copy?.tagline == nil)
+        #expect(copy?.segments == [TimeSegment(start: 100, end: 200)])
+
+        let duplicate = EssayActCompositionService.validate(
+            selection: ActCompositionSelection(orderedSceneIDs: [1], cultMomentIDs: [],
+                                               tagline: "Дилер считает чужие страхи"),
+            candidates: candidates, cultMoments: [], budget: 1000, actType: .hook,
+            conceptTagline: "Ты играешь в игру", takenTaglines: ["Дилер считает чужие страхи"])
+        #expect(duplicate?.tagline == nil)
+
+        let fresh = EssayActCompositionService.validate(
+            selection: ActCompositionSelection(orderedSceneIDs: [1], cultMomentIDs: [],
+                                               tagline: "Дилер считает чужие страхи"),
+            candidates: candidates, cultMoments: [], budget: 1000, actType: .hook,
+            conceptTagline: "Ты играешь в игру")
+        #expect(fresh?.tagline == "Дилер считает чужие страхи")
+
+        // 3-аргументные вызовы (дефолты параметров) остаются валидными
+        let legacy = EssayActCompositionService.validate(
+            selection: ActCompositionSelection(orderedSceneIDs: [1], cultMomentIDs: [],
+                                               tagline: "Ты играешь в игру"),
+            candidates: candidates, cultMoments: [], budget: 1000, actType: .hook)
+        #expect(legacy?.tagline == "Ты играешь в игру")
+    }
+
     // MARK: - parseSelection
 
     @Test("parseSelection: инт-иды, фенсы, толерантные строки и вложенная форма")
@@ -366,6 +519,26 @@ struct EssayActCompositionServiceTests {
 
     // MARK: - Промпт composeAct
 
+    /// Концепт и меню для проверок промпта: в меню нет ни одного КУЛЬТ-маркера, чтобы
+    /// отсутствие «КУЛЬТ» в промпте означало именно правило D3, а не пустое меню.
+    private func promptConcept() -> ThematicConcept {
+        ThematicConcept(
+            word: "Эго", tagline: "Ты играешь в игру", philosophicalPremise: "Тезис",
+            suggestedTitle: "Хук | «Револьвер»", accentColorHex: "#F5D020")
+    }
+
+    private func promptMenuText() -> String {
+        "КАНДИДАТЫ СЦЕН (выбирай ТОЛЬКО по id из этого списка):\n[1] …\n[2] …"
+    }
+
+    private func actPrompt(hasCultMoments: Bool) -> String {
+        EssayActCompositionService.composeActSystemPrompt(
+            actType: .downfall, actTitle: "Падение героя", actBeat: "Герой теряет контроль",
+            movieTitle: "Револьвер", concept: promptConcept(), budget: 250,
+            menuText: promptMenuText(), windowContext: "срез окна",
+            hasCultMoments: hasCultMoments)
+    }
+
     @Test("промпт composeAct: акт римскими, бюджет, анти-галлюцинационная строка")
     func composeActPromptContent() {
         let concept = ThematicConcept(
@@ -379,8 +552,69 @@ struct EssayActCompositionServiceTests {
         #expect(prompt.contains("АКТ II «Падение героя»"))
         #expect(prompt.contains("эссе «Эго» по фильму «Револьвер»"))
         #expect(prompt.contains("БЮДЖЕТ АКТА: ≈250с"))
-        #expect(prompt.contains("85–100% бюджета (213–250с)"))
+        // коридор промпта обязан совпадать с валидатором: budgetFillMaximum = 1.05,
+        // «85–100%» звало модель в диапазон, который валидатор всё равно бы снёс
+        #expect(prompt.contains("85–105% бюджета (213–263с)"))
+        #expect(!prompt.contains("85–100%"))
         #expect(prompt.contains("Не выдумывай id, таймкоды, имена"))
         #expect(prompt.contains("\"scenes\": [2, 1, 5]"))
+    }
+
+    @Test("промпт без подтверждённых культ-моментов: ни слова «КУЛЬТ» и cultMoments: [] (D3)")
+    func composeActPromptWithoutCultMoments() {
+        let prompt = actPrompt(hasCultMoments: false)
+        #expect(!prompt.contains("КУЛЬТ"))
+        #expect(prompt.contains("Культ-моментов, подтверждённых транскриптом, в этом окне нет"))
+        #expect(prompt.contains("верни \"cultMoments\": []"))
+        #expect(prompt.contains("{\"reasoning\": \"...\", \"scenes\": [2, 1, 5], \"cultMoments\": [], \"tagline\""))
+
+        // с подтверждёнными моментами правило и пример с [1] возвращаются
+        let withCult = actPrompt(hasCultMoments: true)
+        #expect(withCult.contains("Включай культовые сцены (КУЛЬТ), если не ломают ритм."))
+        #expect(withCult.contains("\"cultMoments\": [1]"))
+        #expect(!withCult.contains("\"cultMoments\": []"))
+    }
+
+    @Test("промпт акта: блок ТЭГЛАЙН АКТА с запретом копировать слоган темы и соседа (D9)")
+    func composeActPromptForbidsTaglineCopy() throws {
+        let prompt = actPrompt(hasCultMoments: true)
+        #expect(prompt.contains("ТЭГЛАЙН АКТА"))
+        #expect(prompt.contains("tagline ≤ 60 символов, обязан описывать СЦЕНЫ этого акта"))
+        #expect(prompt.contains("ЗАПРЕЩЕНО повторять слоган темы «Ты играешь в игру» целиком, по кускам или переставленными словами"))
+        #expect(prompt.contains("ЗАПРЕЩЕНО повторять подзаголовок другого акта"))
+        // блок идёт сразу после задачи акта — до бюджета и меню
+        let beatRange = try #require(prompt.range(of: "ЗАДАЧА АКТА"))
+        let taglineRange = try #require(prompt.range(of: "ТЭГЛАЙН АКТА"))
+        let budgetRange = try #require(prompt.range(of: "БЮДЖЕТ АКТА"))
+        #expect(beatRange.lowerBound < taglineRange.lowerBound)
+        #expect(taglineRange.lowerBound < budgetRange.lowerBound)
+    }
+
+    @Test("промпт акта с пустым dramaticBeat (резолв до монтажа): строки «ЗАДАЧА АКТА» нет вовсе")
+    func composeActPromptOmitsEmptyActTask() throws {
+        let prompt = EssayActCompositionService.composeActSystemPrompt(
+            actType: .catharsis, actTitle: "Катарсис и Прорыв", actBeat: "",
+            movieTitle: "Револьвер", concept: promptConcept(), budget: 156,
+            menuText: promptMenuText(), windowContext: "срез окна", hasCultMoments: false)
+        #expect(!prompt.contains("ЗАДАЧА АКТА"))
+        #expect(!prompt.contains("dramaticBeat"))
+        // заменяющую фразу на этапе промпта изобретать запрещено — порядок задают тип акта,
+        // бюджет и окно, и всё это в промпте остаётся
+        #expect(!prompt.contains("визуальный финал без реплик"))
+        #expect(prompt.contains("АКТ IV «Катарсис и Прорыв»"))
+        #expect(prompt.contains("БЮДЖЕТ АКТА: ≈156с"))
+        #expect(prompt.contains("85–105% бюджета (133–164с)"))
+        #expect(prompt.contains("КАНДИДАТЫ СЦЕН"))
+        #expect(prompt.contains("КОНТЕКСТ ОКНА АКТА"))
+        let themeRange = try #require(prompt.range(of: "ТЕМА:"))
+        let taglineRange = try #require(prompt.range(of: "ТЭГЛАЙН АКТА"))
+        #expect(themeRange.lowerBound < taglineRange.lowerBound)
+
+        // биты из одних пробелов — та же тишина: пустая строка-заглушка не печатается
+        let blank = EssayActCompositionService.composeActSystemPrompt(
+            actType: .catharsis, actTitle: "Катарсис и Прорыв", actBeat: "   ",
+            movieTitle: "Револьвер", concept: promptConcept(), budget: 156,
+            menuText: promptMenuText(), windowContext: "срез окна", hasCultMoments: false)
+        #expect(!blank.contains("ЗАДАЧА АКТА"))
     }
 }

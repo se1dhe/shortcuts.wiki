@@ -53,7 +53,8 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         acts: [LongformAct] = [],
         actStartTimes: [Double] = [],
         totalDuration: Double = 0.0,
-        movieTitle: String
+        movieTitle: String,
+        introQuote: String? = nil
     ) async -> CALayer {
         let rootLayer = CALayer()
         rootLayer.frame = CGRect(origin: .zero, size: renderSize)
@@ -79,13 +80,14 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         )
         rootLayer.addSublayer(subtitlePhrasesLayer)
 
-        // 3. Вступительная золотая линия и адаптивная культовая цитата фильма (0.0с – 4.2с)
+        // 3. Вступительная золотая линия и подтверждённая реплика фильма (0.0с – 4.2с)
         let introTaglineLayer = buildIntroTaglineLayer(
             renderSize: renderSize,
             concept: concept,
             conceptY: conceptY,
             totalDuration: calculatedTotalDuration,
-            movieTitle: movieTitle
+            movieTitle: movieTitle,
+            introQuote: introQuote
         )
         rootLayer.addSublayer(introTaglineLayer)
 
@@ -374,33 +376,20 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
 
     // MARK: - 3. Вступительный подзаголовок темы (Intro Hook, 0.0с – 4.5с)
 
-    private func resolveAdaptiveQuote(for concept: ThematicConcept, movieTitle: String) -> String {
-        let t = movieTitle.lowercased()
-        let w = concept.word.lowercased()
-
-        if t.contains("погоне за счастьем") || t.contains("pursuit of happyness") || w.contains("счасть") {
-            return "«Никому не позволяй говорить, что ты не сможешь чего-то сделать. Даже мне.»"
-        } else if t.contains("бойцовский клуб") || t.contains("fight club") || w.contains("контрол") || w.contains("разгром") {
-            return "«Мы встретились в странный период моей жизни.»"
-        } else if t.contains("крестный отец") || t.contains("крёстный отец") || t.contains("godfather") || w.contains("семь") {
-            return "«Мужчина, который не проводит время со своей семьей, никогда не станет настоящим мужчиной.»"
-        } else if t.contains("интерстеллар") || t.contains("interstellar") || w.contains("космос") {
-            return "«Любовь — это единственное, способное выйти за пределы времени и пространства.»"
-        } else if t.contains("одержимост") || t.contains("whiplash") || w.contains("величи") {
-            return "«Нет в нашем языке слова более вредного, чем „молодец“.»"
-        } else if t.contains("револьвер") || t.contains("revolver") || w.contains("иллюзи") || w.contains("эго") {
-            return "«Твой главный враг прячется там, где ты меньше всего будешь его искать.»"
-        } else if t.contains("темный рыцарь") || t.contains("dark knight") || t.contains("джокер") || t.contains("joker") {
-            return "«Либо ты умираешь героем, либо живешь до тех пор, пока не становишься злодеем.»"
+    /// Строка интро-карточки: подтверждённая поиском по транскрипту реплика — с атрибуцией
+    /// фильма; без неё — тезис эссе без кавычек и без атрибуции. Выдуманная цитата хуже отсутствующей.
+    /// Атрибуция идёт через тот же гейт `isGarbageTitle`, что и описание: экран и манифест
+    /// не должны называть разное («из фильма „Untitled Film“» против «этого произведения»).
+    static func resolveIntroLine(introQuote: String?, concept: ThematicConcept, movieTitle: String) -> String {
+        let quote = (introQuote ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "«»\"\" \n\t"))
+        if !quote.isEmpty {
+            let film = movieTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let attributable = !film.isEmpty && !MovieMetadataService.isGarbageTitle(film)
+            let attribution = attributable ? "\n— из фильма «\(film)»" : ""
+            return "«\(quote)»\(attribution)"
         }
-
-        let raw = concept.tagline.trimmingCharacters(in: .whitespacesAndNewlines)
-        let source = raw.isEmpty ? concept.philosophicalPremise.trimmingCharacters(in: .whitespacesAndNewlines) : raw
-        if source.isEmpty { return "" }
-        if source.hasPrefix("«") && source.hasSuffix("»") {
-            return source
-        }
-        return "«\(source)»"
+        let tagline = concept.tagline.trimmed
+        return tagline.isEmpty ? concept.philosophicalPremise.trimmed : tagline
     }
 
     private func buildIntroTaglineLayer(
@@ -408,7 +397,8 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         concept: ThematicConcept,
         conceptY: CGFloat,
         totalDuration: Double,
-        movieTitle: String = ""
+        movieTitle: String = "",
+        introQuote: String? = nil
     ) -> CALayer {
         let container = CALayer()
         container.frame = CGRect(origin: .zero, size: renderSize)
@@ -430,8 +420,8 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         lineLayer.shadowOffset = CGSize(width: 0, height: -1.0)
         container.addSublayer(lineLayer)
 
-        // Культовая цитата фильма размещается строго ПОД золотой чертой с зазором
-        let taglineText = resolveAdaptiveQuote(for: concept, movieTitle: movieTitle)
+        // Под золотой чертой: подтверждённая реплика фильма либо тезис эссе без кавычек
+        let taglineText = Self.resolveIntroLine(introQuote: introQuote, concept: concept, movieTitle: movieTitle)
         if !taglineText.isEmpty {
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = .center

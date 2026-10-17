@@ -256,4 +256,144 @@ struct LongformSubtitleRendererTests {
         #expect(lineLayers.count == 1)
         #expect(sublayers.count == 3)
     }
+
+    // MARK: - Интро-карточка: заземлённая реплика против тезиса эссе (WP-C)
+
+    /// Контейнер интро-карточки ищем по анимации introTaglineFade; текстовые субслои —
+    /// те, что несут отрисованный contents (золотая линия — только backgroundColor).
+    private func findIntroCard(in overlay: CALayer) -> CALayer? {
+        overlay.sublayers?.first { $0.animation(forKey: "introTaglineFade") != nil }
+    }
+
+    private func makeConcept() -> ThematicConcept {
+        ThematicConcept(
+            word: "СУДЬБА",
+            tagline: "Случайных встреч не бывает.",
+            philosophicalPremise: "Каждый выбор предопределён.",
+            suggestedTitle: "Ты когда-нибудь задумывался, кто отвечает за твою жизнь?"
+        )
+    }
+
+    @Test("Интро-карточка: подтверждённая реплика с атрибуцией, без неё — тезис эссе без кавычек")
+    func testIntroCardQuoteVersusThesis() async throws {
+        let renderer = LongformSubtitleRenderer()
+        let concept = makeConcept()
+        let renderSize = CGSize(width: 1920, height: 1080)
+
+        // 1. Проверенная транскриптом строка — в кавычках и с атрибуцией фильма
+        let withQuote = LongformSubtitleRenderer.resolveIntroLine(
+            introQuote: "в любой игре всегда есть соперник",
+            concept: concept,
+            movieTitle: "Несуществующий Фильм")
+        #expect(withQuote.contains("«в любой игре всегда есть соперник»"))
+        #expect(withQuote.contains("— из фильма «Несуществующий Фильм»"))
+
+        // 2. Без подтверждённой реплики — тезис эссе, БЕЗ кавычек и БЕЗ атрибуции фильма
+        let thesis = LongformSubtitleRenderer.resolveIntroLine(
+            introQuote: nil, concept: concept, movieTitle: "Несуществующий Фильм")
+        #expect(thesis == "Случайных встреч не бывает.")
+        #expect(!thesis.contains("«"))
+        #expect(!thesis.contains("из фильма"))
+
+        // 3. Пустая строка-кандидат не даёт «цитату» из ничего
+        #expect(LongformSubtitleRenderer.resolveIntroLine(
+            introQuote: "  «» ", concept: concept, movieTitle: "").contains("«") == false)
+
+        let overlay = await renderer.makeOverlayLayer(
+            renderSize: renderSize,
+            concept: concept,
+            timedPhrases: [],
+            acts: [],
+            actStartTimes: [],
+            totalDuration: 300.0,
+            movieTitle: "Несуществующий Фильм",
+            introQuote: "в любой игре всегда есть соперник"
+        )
+        guard let quoteCard = findIntroCard(in: overlay) else {
+            Issue.record("Expected an intro tagline card container")
+            return
+        }
+        // Золотая линия остаётся в обоих случаях, текст под ней ровно один блок
+        #expect(quoteCard.sublayers?.contains { $0.backgroundColor != nil } == true)
+        #expect(quoteCard.sublayers?.filter { $0.contents != nil }.count == 1)
+
+        let thesisOverlay = await renderer.makeOverlayLayer(
+            renderSize: renderSize,
+            concept: concept,
+            timedPhrases: [],
+            acts: [],
+            actStartTimes: [],
+            totalDuration: 300.0,
+            movieTitle: "Несуществующий Фильм",
+            introQuote: nil
+        )
+        guard let thesisCard = findIntroCard(in: thesisOverlay) else {
+            Issue.record("Expected an intro tagline card container for the thesis case")
+            return
+        }
+        #expect(thesisCard.sublayers?.contains { $0.backgroundColor != nil } == true)
+        #expect(thesisCard.sublayers?.filter { $0.contents != nil }.count == 1)
+    }
+
+    @Test("Прежний хардкод-цитатник фильмов не возвращается ни на одной старой паре триггеров")
+    func testNoHardcodedQuotesRemain() {
+        // Строки удалённого цитатника: прежний пред-монтажный фолбэк возвращал их по названиям
+        // фильмов и словам темы — возвращаться они не имеют права ни на одной старой паре
+        let forbidden = [
+            "Никому не позволяй говорить, что ты не сможешь чего-то сделать. Даже мне.",
+            "Мы встретились в странный период моей жизни.",
+            "Мужчина, который не проводит время со своей семьей, никогда не станет настоящим мужчиной.",
+            "Любовь — это единственное, способное выйти за пределы времени и пространства.",
+            "Нет в нашем языке слова более вредного, чем „молодец“.",
+            "Твой главный враг прячется там, где ты меньше всего будешь его искать.",
+            "Либо ты умираешь героем, либо живешь до тех пор, пока не становишься злодеем."
+        ]
+        let triggers: [(movieTitle: String, word: String)] = [
+            ("В погоне за счастьем", "СЧАСТЬЕ"),
+            ("Бойцовский клуб", "КОНТРОЛЬ"),
+            ("Крестный отец", "СЕМЬЯ"),
+            ("Интерстеллар", "КОСМОС"),
+            ("Одержимость", "ВЕЛИЧИЕ"),
+            ("Револьвер", "ИЛЛЮЗИЯ"),
+            ("Темный рыцарь", "ХАОС")
+        ]
+
+        for trigger in triggers {
+            let concept = ThematicConcept(
+                word: trigger.word,
+                tagline: "\(trigger.word) — тезис эссе.",
+                philosophicalPremise: "Посылка про \(trigger.word).",
+                suggestedTitle: trigger.movieTitle
+            )
+            // без подтверждённой реплики карточка показывает тезис, а не цитату из чужого фильма
+            let withoutQuote = LongformSubtitleRenderer.resolveIntroLine(
+                introQuote: nil, concept: concept, movieTitle: trigger.movieTitle)
+            #expect(!withoutQuote.isEmpty, "Интро-строка не должна исчезать совсем")
+            for phrase in forbidden {
+                #expect(!withoutQuote.contains(phrase),
+                        "Хардкод-цитата вернулась для пары \(trigger.movieTitle)/\(trigger.word)")
+            }
+
+            // с заземлённой репликой — только она, никаких чужих фраз
+            let withQuote = LongformSubtitleRenderer.resolveIntroLine(
+                introQuote: "Случайных встреч не бывает", concept: concept, movieTitle: trigger.movieTitle)
+            #expect(withQuote.hasPrefix("«Случайных встреч не бывает»"))
+            for phrase in forbidden {
+                #expect(!withQuote.contains(phrase))
+            }
+        }
+
+        // Живой источник текста интро — жанровая матрица: без подтверждённой реплики на экран
+        // уходит её таглайн, поэтому ни одна строка матрицы не имеет права быть цитатой фильма
+        for cluster in GenreThematicTaxonomy.GenreCluster.allCases {
+            for concept in GenreThematicTaxonomy.concepts(for: cluster) {
+                let line = LongformSubtitleRenderer.resolveIntroLine(
+                    introQuote: nil, concept: concept, movieTitle: "Несуществующий Фильм")
+                for phrase in forbidden {
+                    #expect(!line.contains(phrase),
+                            "Реплика фильма вернулась в матрицу: \(cluster.rawValue)/\(concept.word)")
+                }
+            }
+        }
+    }
 }

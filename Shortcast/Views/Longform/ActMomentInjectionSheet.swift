@@ -192,7 +192,7 @@ struct ActMomentInjectionSheet: View {
             Text("Введите фразу из фильма")
                 .font(.headline)
 
-            Text("Например:\n«Мы встретились в странный период...»\n«Ты просишь без уважения...»\n«Я собираюсь сделать ему предложение...»")
+            Text("Например:\n«ключевая реплика в начале сцены»\n«фраза перед финальным диалогом»\n«любая дословная строка из субтитров»")
                 .font(.caption)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)

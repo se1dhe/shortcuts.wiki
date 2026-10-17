@@ -1,8 +1,27 @@
 import Foundation
 import MLXLMCommon
+import OSLog
 
 /// Реализация ThematicConceptDiscovering для выявления тем Shortcast Cinema (SOLID)
 final class LongformThematicService: ThematicConceptDiscovering, Sendable {
+
+    private static let logger = Logger(subsystem: "app.shortcast", category: "Thematic")
+
+    /// Максимум реплик-свидетелей, которые оставляем у одной темы (2–3 по промпту)
+    static let maxEvidenceQuotes = 3
+
+    /// Границы правила 6 промпта: 2–8 слов — иначе одинокая «в» набирает порог через `contains`
+    static let minEvidenceQuoteWords = 2
+    static let maxEvidenceQuoteWords = 8
+
+    /// Короче 3 букв полное совпадение ловит служебные слова («в», «он») — не заземляем
+    static let minThemeWordChars = 3
+
+    /// 5 букв — морфологический запас стемма: «правд» ловит «правду», но не «правильно»
+    static let minThemeStemChars = 5
+
+    /// Подтверждением темы считаются минимум два РАЗНЫХ дословных носителя слова темы
+    static let minThemeWordCarriers = 2
 
     /// Подсказка для LLM в роли сценариста-философа и вирусного YouTube-режиссера
     static func thematicSystemPrompt(movieTitle: String, genres: [String] = []) -> String {
@@ -34,9 +53,10 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
         Требования к анализу:
         1. Выяви ОДНО мощное якорное слово темы (word) с большой буквы — оно ДОЛЖНО отражать жанр и эмоциональное ядро фильма.
         2. Сформулируй глубокий драматургический разбор сценария (aiReasoning): объясни автору эссе, почему именно эта тема является скрытым двигателем сюжета, как она раскрывается в поступках героев и почему зритель будет поражен этим смыслом.
-        3. Предложи хлесткий слоган (tagline, 1 предложение), философский тезис о цене выбора/успеха (philosophicalPremise) и вирусный YouTube-заголовок (suggestedTitle) — хук-интригу от 2-го лица, ОБЯЗАТЕЛЬНО с названием фильма «\(movieTitle)», НЕ длиннее 100 символов, строго в формате «Хук | «Фильм»».
+        3. Предложи хлесткий слоган (tagline, 1 предложение), философский тезис о цене выбора/успеха (philosophicalPremise) и вирусный YouTube-заголовок (suggestedTitle) — хук-интригу от 2-го лица, ОБЯЗАТЕЛЬНО с названием фильма «\(movieTitle)», НЕ длиннее 100 символов, строго в формате «Хук | «Фильм»»; не приписывай фильму событий, которых в срезе нет.
         4. Предложи от 3 до 5 альтернативных граней фильма (alternativeConcepts), если автор захочет смонтировать ролик с другим смысловым акцентом.
         5. Не выдумывай имена, события и цитаты: используй ТОЛЬКО имена и факты из среза диалогов и справки о фильме.
+        6. Для каждой темы верни evidenceQuotes — 2–3 КОРОТКИЕ ДОСЛОВНЫЕ реплики (2–8 слов) только из приведённого среза диалогов, в которых тема реально проявляется; придуманные реплики = брак ответа.
 
         ФОРМАТ ВЫВОДА:
         Ответь СТРОГО валидным JSON-объектом без лишних предисловий и комментариев:
@@ -46,7 +66,8 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
             "tagline": "Любовь, которой не страшно расстояние, но страшно опоздать на одну секунду.",
             "philosophicalPremise": "Время — единственный враг, которого невозможно победить, но можно обмануть, если успеешь сказать главное.",
             "suggestedTitle": "Эта история докажет: опоздать на минуту — значит потерять целую жизнь | «В погоне за счастьем».",
-            "accentColorHex": "#F5D020"
+            "accentColorHex": "#F5D020",
+            "evidenceQuotes": ["мы опоздали на одну секунду", "позвони мне завтра"]
           },
           "aiReasoning": "Глубокий разбор диалогов выявил центральный конфликт фильма...",
           "alternativeConcepts": [
@@ -55,7 +76,8 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
               "tagline": "Случайных писем не бывает.",
               "philosophicalPremise": "Каждый выбор, который мы считаем случайным, — ответ на вопрос, который ещё не задан.",
               "suggestedTitle": "Ты когда-нибудь задумывался, что твоя жизнь — это чей-то ответ на молитву | «Дом у озера».",
-              "accentColorHex": "#E8A0BF"
+              "accentColorHex": "#E8A0BF",
+              "evidenceQuotes": ["случайных писем не бывает"]
             }
           ]
         }
@@ -168,6 +190,7 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
         dossier: FilmDossier?
     ) async throws -> ThematicAnalysisResult {
         let sampleText = Self.stratifiedThematicSample(from: transcript)
+        let search = TranscriptMomentSearchService()
 
         // 1. Всегда запускаем Director LLM на реальном транскрипте Whisper, если доступен modelManager
         if let mm = modelManager, !sampleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -179,65 +202,46 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
                 genres: genres,
                 dossier: dossier
             ) {
-                return aiResult
+                // Тема обязана подтвердиться дословными репликами из транскрипта; выдуманные — брак
+                let grounded = Self.ground(aiResult.allConcepts, in: transcript, search: search)
+                if let head = grounded.first {
+                    let reasoning: String
+                    if head.word.caseInsensitiveCompare(aiResult.primaryConcept.word) == .orderedSame {
+                        reasoning = head.aiReasoning ?? aiResult.aiReasoning
+                    } else {
+                        // разбор модели написан про свергнутую тему — поднятой не приписываем
+                        reasoning = head.aiReasoning ?? Self.demotionReasoning(
+                            promoted: head,
+                            demoted: aiResult.primaryConcept
+                        )
+                    }
+                    return ThematicAnalysisResult(
+                        primaryConcept: head,
+                        aiReasoning: Self.withNothingGroundedNotice(reasoning, concepts: grounded),
+                        alternativeConcepts: Array(grounded.dropFirst())
+                    )
+                }
             }
         }
 
-        // 2. Если модель недоступна или запрос не вернул структуру — формируем эталон с обоснованием
-        let fallbacks = fallbackConcepts(for: movieTitle, genres: genres)
-        guard let first = fallbacks.first else {
-            // Даже если bespoke и жанровые темы пустые — используем универсальный фолбэк из матрицы
-            let universalThemes = GenreThematicTaxonomy.concepts(for: .universal)
-            var defaultConcept = universalThemes.first ?? ThematicConcept(
-                word: "Выбор",
-                tagline: "Каждое решение — это развилка, которая определяет, кем ты станешь.",
-                philosophicalPremise: "Мы — сумма наших выборов.",
-                suggestedTitle: "Один выбор, который определил всё.",
-                accentColorHex: "#F5D020"
-            )
-            defaultConcept.isPrimaryChoice = true
-            return ThematicAnalysisResult(
-                primaryConcept: defaultConcept,
-                aiReasoning: "Центральная тема выбора и его последствий в фильме «\(movieTitle)».",
-                alternativeConcepts: Array(universalThemes.dropFirst())
-            )
+        // 2. Жанровая матрица: её темы заземляются по слову темы и помечаются как замена,
+        //    а не как проверка реплик модели
+        let degradation: String
+        if modelManager == nil {
+            degradation = "модель недоступна"
+        } else if sampleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            degradation = "срез диалогов пуст"
+        } else {
+            degradation = "LLM не вернул структуру"
         }
-
-        let dynamicReasoning: String = {
-            let titleLower = movieTitle.lowercased()
-            if titleLower.contains("револьвер") || titleLower.contains("revolver") {
-                return "В диалогах Джейка Грина, Зака и Ави вся драма строится вокруг иллюзии контроля. Главный конфликт сюжета — это не криминальная война с Макой, а внутренняя битва с собственным голосом в голове («твой лучший разводчик — это твой голос в голове»). Эго — истинный враг и главное ядро фильма."
-            } else if titleLower.contains("бойцовск") || titleLower.contains("fight club") {
-                return "В диалогах Тайлера Дёрдена центральная идея — отказ от комфорта общества потребления и поиск подлинного себя через внутренний бунт и освобождение."
-            } else if titleLower.contains("крестн") || titleLower.contains("крёстн") || titleLower.contains("godfather") {
-                return "Драма семьи Корлеоне раскрывает цену власти: чтобы защитить близких, Майкл жертвует собственной душой и хладнокровно уничтожает всех, кто встает на пути."
-            } else if titleLower.contains("рыцарь") || titleLower.contains("dark knight") {
-                return "Противостояние Бэтмена и Джокера строится вокруг хрупкости порядка и выбора сохранить моральный компас перед лицом абсолютного хаоса."
-            }
-            // Адаптивный reasoning на основе жанрового кластера
-            let cluster = GenreThematicTaxonomy.detectCluster(from: genres)
-            switch cluster {
-            case .romance:
-                return "Анализ диалогов фильма «\(movieTitle)» выявил центральный конфликт вокруг концепта «\(first.word)» — глубокое исследование любви, времени и человеческой близости как смыслового стержня."
-            case .drama:
-                return "Драматургия «\(movieTitle)» строится вокруг концепта «\(first.word)» — фундаментальных человеческих выборов и их необратимых последствий."
-            case .sciFi:
-                return "Научно-фантастический мир «\(movieTitle)» исследует концепт «\(first.word)» — границы реальности, технологий и человечности."
-            default:
-                return "Анализ ключевых диалогов выявил фундаментальный конфликт вокруг концепта «\(first.word)» как смыслового стержня фильма «\(movieTitle)»."
-            }
-        }()
-
-        var primary = first
-        primary.isPrimaryChoice = true
-        primary.aiReasoning = dynamicReasoning
-        let alts = Array(fallbacks.dropFirst())
-
-        return ThematicAnalysisResult(
-            primaryConcept: primary,
-            aiReasoning: dynamicReasoning,
-            alternativeConcepts: alts
+        Self.logger.notice("Темы: жанровый фолбэк (\(degradation, privacy: .public)) — транскрипт \(transcript.segments.count, privacy: .public) реплик, срез \(sampleText.count, privacy: .public) символов")
+        let fallbacks = Self.ground(
+            fallbackConcepts(genres: genres),
+            in: transcript,
+            search: search,
+            taxonomyFallback: true
         )
+        return Self.fallbackAnalysis(movieTitle: movieTitle, transcript: transcript, concepts: fallbacks)
     }
 
     func discoverConcepts(
@@ -276,16 +280,9 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
             let objJSON = String(clean[startObj.lowerBound..<endObj.upperBound])
             if let data = objJSON.data(using: .utf8) {
                 struct RawObjectResponse: Decodable {
-                    struct RawConcept: Decodable {
-                        let word: String?
-                        let tagline: String?
-                        let philosophicalPremise: String?
-                        let suggestedTitle: String?
-                        let accentColorHex: String?
-                    }
-                    let primaryConcept: RawConcept?
+                    let primaryConcept: RawThematicConcept?
                     let aiReasoning: String?
-                    let alternativeConcepts: [RawConcept]?
+                    let alternativeConcepts: [RawThematicConcept]?
                 }
 
                 if let parsed = try? JSONDecoder().decode(RawObjectResponse.self, from: data),
@@ -303,7 +300,8 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
                         suggestedTitle: p.suggestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Этот фильм изменит твоё восприятие.",
                         accentColorHex: p.accentColorHex ?? "#F5D020",
                         isPrimaryChoice: true,
-                        aiReasoning: reasoning
+                        aiReasoning: reasoning,
+                        evidenceQuotes: Self.sanitizedEvidenceQuotes(p.evidenceQuotes)
                     )
 
                     let alts = (parsed.alternativeConcepts ?? []).compactMap { item -> ThematicConcept? in
@@ -316,7 +314,8 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
                             suggestedTitle: item.suggestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Правда, которую скрывает этот фильм.",
                             accentColorHex: item.accentColorHex ?? "#F5D020",
                             isPrimaryChoice: false,
-                            aiReasoning: nil
+                            aiReasoning: nil,
+                            evidenceQuotes: Self.sanitizedEvidenceQuotes(item.evidenceQuotes)
                         )
                     }
 
@@ -356,16 +355,8 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
             clean = String(clean[start.lowerBound..<end.upperBound])
         }
 
-        struct RawConcept: Decodable {
-            let word: String?
-            let tagline: String?
-            let philosophicalPremise: String?
-            let suggestedTitle: String?
-            let accentColorHex: String?
-        }
-
         if let data = clean.data(using: .utf8),
-           let rawList = try? JSONDecoder().decode([RawConcept].self, from: data) {
+           let rawList = try? JSONDecoder().decode([RawThematicConcept].self, from: data) {
             let parsed = rawList.compactMap { item -> ThematicConcept? in
                 guard let w = item.word?.trimmingCharacters(in: .whitespacesAndNewlines), !w.isEmpty,
                       let tag = item.tagline?.trimmingCharacters(in: .whitespacesAndNewlines), !tag.isEmpty,
@@ -377,7 +368,8 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
                     tagline: tag,
                     philosophicalPremise: prem,
                     suggestedTitle: title,
-                    accentColorHex: item.accentColorHex ?? "#F5D020"
+                    accentColorHex: item.accentColorHex ?? "#F5D020",
+                    evidenceQuotes: Self.sanitizedEvidenceQuotes(item.evidenceQuotes)
                 )
             }
             if !parsed.isEmpty {
@@ -388,322 +380,333 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
         return []
     }
 
-    /// Высококачественные авторские эталонные темы для ключевых шедевров кинематографа
-    func bespokeConcepts(for movieTitle: String) -> [ThematicConcept] {
-        let titleLower = movieTitle.lowercased()
+    /// Сырой концепт из ответа модели: `evidenceQuotes` декодируется снисходительно
+    /// (массив, одиночная строка или отсутствие поля), чтобы кривое поле не убивало весь ответ
+    private struct RawThematicConcept: Decodable {
+        let word: String?
+        let tagline: String?
+        let philosophicalPremise: String?
+        let suggestedTitle: String?
+        let accentColorHex: String?
+        let evidenceQuotes: [String]
 
-        if titleLower.contains("револьвер") || titleLower.contains("revolver") {
-            return [
-                ThematicConcept(
-                    word: "Эго",
-                    tagline: "Твой главный враг прячется там, где ты меньше всего будешь его искать — в твоей голове.",
-                    philosophicalPremise: "Единственный способ победить внутреннего врага — перестать кормить собственную гордость.",
-                    suggestedTitle: "Этот фильм уничтожит твою гордость. Философия Револьвера",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Обман",
-                    tagline: "Единственный способ стать умнее — играть с более умным противником.",
-                    philosophicalPremise: "Первое правило шахмат: защищай свои интересы, понимая истинную игру манипулятора.",
-                    suggestedTitle: "Ты проиграешь, если не поймешь эту разводку.",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Страх",
-                    tagline: "Страх потери контроля разрушает человека быстрее любой пули.",
-                    philosophicalPremise: "Пока ты боишься потерять то, чем дорожишь — тобой управляет кто-то другой.",
-                    suggestedTitle: "Твой главный страх управляет каждым твоим решением.",
-                    accentColorHex: "#E50914"
-                ),
-                ThematicConcept(
-                    word: "Иллюзия",
-                    tagline: "Ты думаешь, что контролируешь ситуацию, но ситуация контролирует тебя.",
-                    philosophicalPremise: "Иллюзия выбора — самое изощренное оружие против человека, уверенного в своей правоте.",
-                    suggestedTitle: "Ты живёшь в иллюзии контроля. Жесткая правда.",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Жадность",
-                    tagline: "Жадность ослепляет разум, заставляя верить в собственную неуязвимость.",
-                    philosophicalPremise: "Деньги не спасают от внутренней пустоты, они лишь делают финал неизбежным.",
-                    suggestedTitle: "Алчность всегда требует платы кровью.",
-                    accentColorHex: "#E50914"
-                ),
-                ThematicConcept(
-                    word: "Свобода",
-                    tagline: "Ты свободен только тогда, когда готов отказаться от того, за что держишься сильнее всего.",
-                    philosophicalPremise: "Истинная свобода начинается в тот момент, когда тебе больше нечего терять и нечего доказывать.",
-                    suggestedTitle: "Как стать по-настоящему свободным. Урок Револьвера",
-                    accentColorHex: "#F5D020"
-                )
-            ]
+        enum CodingKeys: String, CodingKey {
+            case word, tagline, philosophicalPremise, suggestedTitle, accentColorHex, evidenceQuotes
         }
 
-        if titleLower.contains("бойцовск") || titleLower.contains("fight club") {
-            return [
-                ThematicConcept(
-                    word: "Бунт",
-                    tagline: "Вещи, которыми ты владеешь, в конце концов начинают владеть тобой.",
-                    philosophicalPremise: "Отказ от иллюзорного комфорта общества потребления ради пробуждения настоящей жизни.",
-                    suggestedTitle: "Вещи, которыми ты владеешь, овладели тобой.",
-                    accentColorHex: "#E50914"
-                ),
-                ThematicConcept(
-                    word: "Боль",
-                    tagline: "Лишь утратив всё до конца, мы обретаем истинную свободу.",
-                    philosophicalPremise: "Физическая боль как единственный способ вырваться из оцепенения современного мира.",
-                    suggestedTitle: "Лишь потеряв всё, ты поймёшь, кто ты есть.",
-                    accentColorHex: "#E50914"
-                ),
-                ThematicConcept(
-                    word: "Двойственность",
-                    tagline: "Кто ты на самом деле, когда никто не видит?",
-                    philosophicalPremise: "Раскол личности между тихим конформистом и разрушительным лидером.",
-                    suggestedTitle: "Внутри тебя живёт тот, кого ты боишься.",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Свобода",
-                    tagline: "Самосовершенствование — это онанизм. Саморазрушение — вот ответ.",
-                    philosophicalPremise: "Освобождение через разрушение навязанных социальных ожиданий и статусов.",
-                    suggestedTitle: "Прекрати пытаться нравиться этому миру.",
-                    accentColorHex: "#F5D020"
-                )
-            ]
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            word = try container.decodeIfPresent(String.self, forKey: .word)
+            tagline = try container.decodeIfPresent(String.self, forKey: .tagline)
+            philosophicalPremise = try container.decodeIfPresent(String.self, forKey: .philosophicalPremise)
+            suggestedTitle = try container.decodeIfPresent(String.self, forKey: .suggestedTitle)
+            accentColorHex = try container.decodeIfPresent(String.self, forKey: .accentColorHex)
+            if let list = try? container.decode([String].self, forKey: .evidenceQuotes) {
+                evidenceQuotes = list
+            } else if let single = try? container.decode(String.self, forKey: .evidenceQuotes) {
+                evidenceQuotes = [single]
+            } else {
+                evidenceQuotes = []
+            }
         }
-
-        if titleLower.contains("крестн") || titleLower.contains("крёстн") || titleLower.contains("godfather") {
-            return [
-                ThematicConcept(
-                    word: "Власть",
-                    tagline: "Никогда не сердись и не угрожай. Заставь людей рассуждать здраво.",
-                    philosophicalPremise: "Настоящая сила заключается в хладнокровии и умении предвидеть последствия каждого слова.",
-                    suggestedTitle: "Настоящая власть всегда говорит тихо.",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Семья",
-                    tagline: "Мужчина, который не уделяет времени семье, никогда не станет настоящим мужчиной.",
-                    philosophicalPremise: "Вся империя строится ради защиты близких, но сама же их и пожирает.",
-                    suggestedTitle: "Единственное, ради чего стоит жить.",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Преданность",
-                    tagline: "Держи друзей близко, а врагов еще ближе.",
-                    philosophicalPremise: "Цена предательства всегда неизбежна, а преданность проверяется в кризис.",
-                    suggestedTitle: "Никогда не доверяй тому, кто однажды предал.",
-                    accentColorHex: "#E50914"
-                ),
-                ThematicConcept(
-                    word: "Холоднокровие",
-                    tagline: "Это ничего личного. Это просто бизнес.",
-                    philosophicalPremise: "Эмоции в принятии судьбоносных решений ведут к неминуемой гибели.",
-                    suggestedTitle: "Твои эмоции — твой главный враг.",
-                    accentColorHex: "#F5D020"
-                )
-            ]
-        }
-
-        if titleLower.contains("рыцарь") || titleLower.contains("dark knight") {
-            return [
-                ThematicConcept(
-                    word: "Хаос",
-                    tagline: "Некоторым людям просто хочется видеть мир в огне.",
-                    philosophicalPremise: "Разум бессилен против хаоса, если у человека нет твердого морального компаса.",
-                    suggestedTitle: "Почему порядок всегда проигрывает хаосу.",
-                    accentColorHex: "#E50914"
-                ),
-                ThematicConcept(
-                    word: "Символ",
-                    tagline: "Либо ты умираешь героем, либо живешь до тех пор, пока не станешь злодеем.",
-                    philosophicalPremise: "Тяжесть быть защитником города, готовым принять всеобщее осуждение ради высшего блага.",
-                    suggestedTitle: "Ты умрёшь героем или станешь злодеем?",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Выбор",
-                    tagline: "В самые темные времена люди показывают свою истинную суть.",
-                    philosophicalPremise: "Нравственная дилемма: спасти себя или сохранить человечность перед лицом неминуемой гибели.",
-                    suggestedTitle: "В критический момент каждый покажет свое лицо.",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Тьма",
-                    tagline: "Ночь темнее всего перед самым рассветом.",
-                    philosophicalPremise: "Способность выдержать удары судьбы и ненависть толпы ради спасения тех, кто тебя не понимает.",
-                    suggestedTitle: "Тот, кто принимает удар за всех.",
-                    accentColorHex: "#F5D020"
-                )
-            ]
-        }
-
-        if titleLower.contains("сопрано") || titleLower.contains("soprano") {
-            return [
-                ThematicConcept(
-                    word: "Жалость",
-                    tagline: "Тони может контролировать всё, кроме собственной пустоты.",
-                    philosophicalPremise: "Есть вещи, от которых не спасает ни сила, ни статус, ни деньги — пустота внутри.",
-                    suggestedTitle: "Однажды ты поймёшь, что всё это тебя не спасло.",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Характер",
-                    tagline: "В этом мире нельзя казаться слабым ни на секунду.",
-                    philosophicalPremise: "Чем выше ты поднимаешься, тем больше вокруг тех, кто рядом только из страха или выгоды.",
-                    suggestedTitle: "В этом мире нельзя быть слабым.",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Одиночество",
-                    tagline: "Когда ты номер один — в итоге со всеми проблемами остаешься один.",
-                    philosophicalPremise: "Власть требует платы, которую большинство не способно вынести.",
-                    suggestedTitle: "Цена того, чтобы быть первым.",
-                    accentColorHex: "#E50914"
-                ),
-                ThematicConcept(
-                    word: "Семья",
-                    tagline: "Ты пытаешься защитить близких от мира, но защищать их приходится от тебя.",
-                    philosophicalPremise: "Лицемерие человека, прикрывающего криминал любовью к семье.",
-                    suggestedTitle: "Самый тяжелый груз, который ты несешь.",
-                    accentColorHex: "#F5D020"
-                )
-            ]
-        }
-
-        if titleLower.contains("левша") || titleLower.contains("southpaw") {
-            return [
-                ThematicConcept(
-                    word: "Трудность",
-                    tagline: "Ты поймешь, насколько ты силен, только когда потеряешь всё.",
-                    philosophicalPremise: "Можно потерять титул, дом и семью, но подняться ради ребенка.",
-                    suggestedTitle: "Ты поймешь, насколько ты силен, только когда потеряешь всё.",
-                    accentColorHex: "#E50914"
-                ),
-                ThematicConcept(
-                    word: "Гнев",
-                    tagline: "Ярость делает тебя опасным, но дисциплина делает тебя непобедимым.",
-                    philosophicalPremise: "Твой главный враг на ринге — это ты сам, пока ты не обуздаешь свою боль.",
-                    suggestedTitle: "Твой гнев уничтожит тебя, если ты не научишься этому.",
-                    accentColorHex: "#E50914"
-                ),
-                ThematicConcept(
-                    word: "Возвращение",
-                    tagline: "Падение — это не финал, а начало пути обратно.",
-                    philosophicalPremise: "Настоящий чемпион определяется не тем, как он бьет, а тем, как держит удар.",
-                    suggestedTitle: "Никогда не сдавайся, когда остался один.",
-                    accentColorHex: "#F5D020"
-                )
-            ]
-        }
-
-        if titleLower.contains("социальн") || titleLower.contains("social network") {
-            return [
-                ThematicConcept(
-                    word: "Гениальность",
-                    tagline: "Иногда тебя не понимают просто потому, что ты видишь будущее.",
-                    philosophicalPremise: "Марк создал сеть для сотен миллионов людей, но остался абсолютно одинок.",
-                    suggestedTitle: "Иногда, чтобы победить, нужно перестать быть удобным.",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Фокус",
-                    tagline: "Ты не можешь завести 500 миллионов друзей, не нажив несколько врагов.",
-                    philosophicalPremise: "Бескомпромиссная преданность идее требует безжалостного отсечения лишнего.",
-                    suggestedTitle: "Ты проиграешь, если будешь пытаться нравиться всем.",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Предательство",
-                    tagline: "В бизнесе дружба стоит дешевле, чем развитие продукта.",
-                    philosophicalPremise: "Трагедия тех, кто идет до конца — оставить позади тех, с кем начинал.",
-                    suggestedTitle: "Цена масштаба, о которой никто не предупреждает.",
-                    accentColorHex: "#E50914"
-                )
-            ]
-        }
-
-        if titleLower.contains("счасть") || titleLower.contains("happyness") {
-            return [
-                ThematicConcept(
-                    word: "Терпение",
-                    tagline: "Способность выдержать период, когда ничего не получается.",
-                    philosophicalPremise: "Пока ты продолжаешь идти — история еще не закончена.",
-                    suggestedTitle: "Ты никогда не узнаешь, насколько был близок!",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Отец",
-                    tagline: "Обещание сыну, которое невозможно нарушить.",
-                    philosophicalPremise: "Никому не позволяй говорить, что ты чего-то не можешь. Даже мне.",
-                    suggestedTitle: "Защищай свою мечту любой ценой.",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Надежда",
-                    tagline: "Эта маленькая часть моей жизни называется Счастье.",
-                    philosophicalPremise: "Достоинство человека проверяется в моменты, когда у него нет даже пяти долларов.",
-                    suggestedTitle: "Ты поймешь это только пройдя через ад.",
-                    accentColorHex: "#F5D020"
-                )
-            ]
-        }
-
-        if titleLower.contains("дом у озера") || titleLower.contains("lake house") {
-            return [
-                ThematicConcept(
-                    word: "Время",
-                    tagline: "Любовь, которой не страшно расстояние, но страшно опоздать на одну секунду.",
-                    philosophicalPremise: "Время — единственный враг, которого невозможно победить, но можно обмануть, если успеешь сказать главное.",
-                    suggestedTitle: "Эта история докажет тебе, что опоздать на минуту — значит потерять целую жизнь.",
-                    accentColorHex: "#E8A0BF"
-                ),
-                ThematicConcept(
-                    word: "Разлука",
-                    tagline: "Одиночество двоих, разделённых не километрами, а двумя годами ожидания.",
-                    philosophicalPremise: "Настоящая близость не требует физического присутствия — она требует веры в то, что встреча возможна.",
-                    suggestedTitle: "Почему расстояние между людьми измеряется не в метрах, а в невысказанных словах.",
-                    accentColorHex: "#C8A2C8"
-                ),
-                ThematicConcept(
-                    word: "Судьба",
-                    tagline: "Случайных писем не бывает: как наши решения отзываются в жизнях тех, кого мы любим.",
-                    philosophicalPremise: "Каждый выбор, который кажется случайным, на самом деле предопределён глубинной связью душ.",
-                    suggestedTitle: "Ты когда-нибудь задумывался, что твоя жизнь — это чей-то ответ на молитву?",
-                    accentColorHex: "#F5D020"
-                ),
-                ThematicConcept(
-                    word: "Ожидание",
-                    tagline: "Самое сложное испытание — не прийти сегодня, чтобы сохранить жизнь любимого завтра.",
-                    philosophicalPremise: "Терпение в любви — это не пассивность, а высшая форма верности и самопожертвования.",
-                    suggestedTitle: "Ты способен ждать того, кого ещё не встретил?",
-                    accentColorHex: "#87CEEB"
-                ),
-                ThematicConcept(
-                    word: "Прощение",
-                    tagline: "Отпустить прошлое — единственный способ впустить в жизнь будущее.",
-                    philosophicalPremise: "Обида на родителей и прошлые ошибки отравляет настоящее, пока ты не решишься сделать шаг навстречу.",
-                    suggestedTitle: "Почему отпустить — это не сдаться, а наконец начать жить.",
-                    accentColorHex: "#98D8C8"
-                )
-            ]
-        }
-
-        return []
     }
 
-    /// Адаптивный фолбэк на основе жанровой семантической матрицы (SOLID: OCP)
-    func fallbackConcepts(for movieTitle: String, genres: [String] = []) -> [ThematicConcept] {
-        let bespoke = bespokeConcepts(for: movieTitle)
-        if !bespoke.isEmpty {
-            return bespoke
-        }
-        // Используем адаптивную жанровую матрицу вместо захардкоженного фолбэка
+    /// Чистые реплики-свидетели: без пустых строк, механически в границах правила 6
+    /// (2–8 слов — одиночная «в» и десятисловный пересказ не доказательства) и не больше трёх
+    static func sanitizedEvidenceQuotes(_ raw: [String]) -> [String] {
+        raw.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+           .filter { quote in
+               let words = quote.split(whereSeparator: { $0.isWhitespace }).count
+               return words >= minEvidenceQuoteWords && words <= maxEvidenceQuoteWords
+           }
+           .prefix(maxEvidenceQuotes)
+           .map { $0 }
+    }
+
+    /// Адаптивный фолбэк на основе жанровой семантической матрицы (SOLID: OCP).
+    /// Per-film таблиц больше нет: одна и та же комбинация жанров даёт одни и те же
+    /// темы независимо от названия фильма — привязка к материалу происходит в `ground`.
+    func fallbackConcepts(genres: [String] = []) -> [ThematicConcept] {
         if !genres.isEmpty {
-            return GenreThematicTaxonomy.synthesizeAdaptiveConcepts(
-                movieTitle: movieTitle, genres: genres, overview: nil
-            )
+            return GenreThematicTaxonomy.synthesizeAdaptiveConcepts(genres: genres)
         }
         return GenreThematicTaxonomy.concepts(for: .universal)
+    }
+
+    // MARK: - Заземление тем транскриптом
+
+    /// Подтверждает темы реальными строками транскрипта.
+    /// Реплики модели: оставляем только те `evidenceQuotes`, которые `locateQuote` нашёл
+    /// не ниже `momentMatchThreshold` (40), и храним ДОСЛОВНЫЙ текст найденного интервала,
+    /// а не формулировку модели с её опечатками.
+    /// Темы без реплик от модели заземляем словом темы — это замена: она помечена
+    /// `quoteSource == .themeWordRescue` и залогирована отдельно, а не как подтверждение.
+    /// Тема с нулём подтверждений уступает главную любой подтверждённой альтернативе; если
+    /// не подтверждена ни одна, главной остаётся первая по порядку — и говорит об этом прямо.
+    static func ground(
+        _ concepts: [ThematicConcept],
+        in transcript: Transcript,
+        search: TranscriptMomentSearchService,
+        taxonomyFallback: Bool = false
+    ) -> [ThematicConcept] {
+        var grounded: [ThematicConcept] = []
+        grounded.reserveCapacity(concepts.count)
+
+        for concept in concepts {
+            var result = concept
+            if concept.evidenceQuotes.isEmpty {
+                let carriers = themeWordCarriers(of: concept.word, in: transcript)
+                let lines = verbatimLines(from: carriers, limit: maxEvidenceQuotes)
+                // один и тот же текст в трёх сегментах — не три свидетельства
+                let confirmed = lines.count >= minThemeWordCarriers
+                result.groundedQuotes = confirmed ? lines : []
+                result.quoteSource = confirmed ? .themeWordRescue : .notGrounded
+                if confirmed {
+                    let origin = taxonomyFallback
+                        ? "жанровая матрица, реплик от модели нет"
+                        : "модель не вернула evidenceQuotes"
+                    Self.logger.notice("Тема «\(concept.word, privacy: .public)»: \(origin, privacy: .public) — заземление по слову темы, строк \(lines.count, privacy: .public) из носителей \(carriers.count, privacy: .public); это замена репликам модели, а не подтверждение")
+                }
+            } else {
+                var kept: [String] = []
+                var seen: Set<String> = []
+                for quote in concept.evidenceQuotes {
+                    guard let line = verifiedVerbatimQuote(quote, in: transcript, search: search) else { continue }
+                    let key = normalized(line)
+                    guard !seen.contains(key) else { continue }
+                    seen.insert(key)
+                    kept.append(line)
+                    if kept.count >= maxEvidenceQuotes { break }
+                }
+                // выдуманные моделью реплики стеммом не спасаем: они обязаны умереть
+                result.groundedQuotes = kept
+                result.quoteSource = kept.isEmpty ? .notGrounded : .modelQuote
+            }
+            grounded.append(result)
+        }
+        guard !grounded.isEmpty else { return [] }
+
+        if grounded[0].groundedQuotes.isEmpty {
+            let demoted = grounded[0]
+            var promoteIndex: Int?
+            for i in 1..<grounded.count {
+                if let best = promoteIndex {
+                    if groundingRank(grounded[i]) > groundingRank(grounded[best]) { promoteIndex = i }
+                } else if !grounded[i].groundedQuotes.isEmpty {
+                    promoteIndex = i
+                }
+            }
+            if let i = promoteIndex {
+                var promoted = grounded.remove(at: i)
+                // обоснование модели написано про брошенную тему — поднятой не приписываем
+                if promoted.aiReasoning == nil || promoted.aiReasoning == demoted.aiReasoning {
+                    promoted.aiReasoning = Self.demotionReasoning(promoted: promoted, demoted: demoted)
+                }
+                grounded.insert(promoted, at: 0)
+                Self.logger.notice("Тема «\(demoted.word, privacy: .public)» не подтверждена ни одной репликой (0 из \(demoted.evidenceQuotes.count, privacy: .public)) — главной поднята «\(promoted.word, privacy: .public)»: подтверждённых строк \(promoted.groundedQuotes.count, privacy: .public), источник \(promoted.quoteSource.rawValue, privacy: .public)")
+            } else {
+                Self.logger.notice("Тема «\(demoted.word, privacy: .public)» не подтверждена (0 из \(demoted.evidenceQuotes.count, privacy: .public)) — среди \(grounded.count, privacy: .public) тем подтверждённых нет, главной остаётся незаземлённая «\(demoted.word, privacy: .public)»")
+            }
+        }
+
+        // Флаг главной живёт только у index 0: свергнутая тема его теряет
+        for i in 1..<grounded.count {
+            grounded[i].isPrimaryChoice = false
+        }
+
+        if grounded[0].quoteSource == .modelQuote {
+            Self.logger.notice("Тема «\(grounded[0].word, privacy: .public)» подтверждена \(grounded[0].groundedQuotes.count, privacy: .public) дословными строками транскрипта")
+        }
+        return grounded
+    }
+
+    /// Ранжирование кандидатов на повышение: проверенные реплики модели важнее замены
+    /// по слову темы, при равном источнике — больше строк
+    private static func groundingRank(_ concept: ThematicConcept) -> (Int, Int) {
+        (concept.quoteSource == .modelQuote ? 1 : 0, concept.groundedQuotes.count)
+    }
+
+    /// Проверка реплики модели и возврат ДОСЛОВНОЙ строки транскрипта, а не её формулировки
+    private static func verifiedVerbatimQuote(
+        _ quote: String,
+        in transcript: Transcript,
+        search: TranscriptMomentSearchService
+    ) -> String? {
+        let clean = quote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        guard let located = search.locateQuote(clean, in: transcript),
+              located.1 >= TranscriptMomentSearchService.momentMatchThreshold else { return nil }
+        let slice = transcript.slice(start: located.0.lowerBound, end: located.0.upperBound)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !slice.isEmpty else { return nil }
+        return verbatimPrefix(of: slice, maxWords: maxEvidenceQuoteWords)
+    }
+
+    /// Обоснование жанрового фолбэка: только реальные счётчики лексики темы в транскрипте
+    /// и честная пометка источника строк — никакой выдуманной пересказной прозы
+    static func fallbackReasoning(
+        movieTitle: String,
+        concept: ThematicConcept,
+        transcript: Transcript,
+        origin: String = "жанровой матрицы"
+    ) -> String {
+        let sourceClause: String
+        switch concept.quoteSource {
+        case .modelQuote:
+            sourceClause = " — дословные реплики модели, найденные в транскрипте"
+        case .themeWordRescue:
+            sourceClause = " — реплик от модели нет, это строки по слову темы (замена, не проверка реплик)"
+        case .notGrounded:
+            sourceClause = " — ни одной строкой тема не подтверждена"
+        }
+        return "Тема «\(concept.word)» взята из \(origin) — LLM-разбор «\(movieTitle)» был недоступен. "
+            + "\(themeWordSummary(of: concept.word, in: transcript)); "
+            + "подтверждено \(concept.groundedQuotes.count) реальными строками транскрипта\(sourceClause)."
+    }
+
+    /// Что нашлось по слову темы: формулировка обязана соответствовать реальному числу
+    /// носителей — при нуле нельзя писать «формы найдены»
+    static func themeWordSummary(of word: String, in transcript: Transcript) -> String {
+        let total = transcript.segments.count
+        guard let rule = themeWordRule(of: word) else {
+            return "Слово темы короче \(minThemeWordChars) букв — сверять его нечем (реплик: \(total))"
+        }
+        let hits = themeWordCarriers(of: word, in: transcript).count
+        if hits == 0 {
+            return "Слово темы (\(rule.label)) не найдено ни в одной реплике из \(total)"
+        }
+        return "Слово темы (\(rule.label)) найдено в \(hits) репликах из \(total)"
+    }
+
+    /// Сборка фолбэк-результата: голова списка тем либо честная страховка, когда списка нет.
+    /// Чистая функция: обе ветки проверяются тестами без модели (production-вход — матрица).
+    static func fallbackAnalysis(
+        movieTitle: String,
+        transcript: Transcript,
+        concepts: [ThematicConcept]
+    ) -> ThematicAnalysisResult {
+        let primary = concepts.first ?? Self.ungroundedConcept(movieTitle: movieTitle, transcript: transcript)
+        let reasoning = Self.withNothingGroundedNotice(
+            Self.fallbackReasoning(
+                movieTitle: movieTitle,
+                concept: primary,
+                transcript: transcript,
+                origin: concepts.isEmpty ? "страховки пустого списка тем" : "жанровой матрицы"
+            ),
+            concepts: concepts
+        )
+        var head = primary
+        head.aiReasoning = reasoning
+        return ThematicAnalysisResult(
+            primaryConcept: head,
+            aiReasoning: reasoning,
+            alternativeConcepts: Array(concepts.dropFirst())
+        )
+    }
+
+    /// Голова без подтверждений остаётся главной только по порядку — причина выбора обязана это говорить
+    static func nothingGroundedNotice(_ concepts: [ThematicConcept]) -> String? {
+        guard let head = concepts.first, concepts.allSatisfy({ $0.groundedQuotes.isEmpty }) else { return nil }
+        return "Ни одна из \(concepts.count) тем не подтверждена ни одной дословной строкой транскрипта — "
+            + "главной осталась «\(head.word)» по порядку, а не по доказательствам."
+    }
+
+    static func withNothingGroundedNotice(_ reasoning: String, concepts: [ThematicConcept]) -> String {
+        guard let notice = nothingGroundedNotice(concepts) else { return reasoning }
+        return reasoning.isEmpty ? notice : reasoning + "\n" + notice
+    }
+
+    /// Нижняя страховка «подтвердить нечем»: текст выводится из реальных счётчиков транскрипта
+    static func ungroundedConcept(movieTitle: String, transcript: Transcript) -> ThematicConcept {
+        ThematicConcept(
+            word: "Молчание",
+            tagline: "В транскрипте фильма \(transcript.segments.count) реплик — тему заявить нечем.",
+            philosophicalPremise: "Ни одна тема не подтверждена ни одной реальной строкой транскрипта.",
+            suggestedTitle: "Фильм без единой подтверждённой реплики | «\(movieTitle)»"
+        )
+    }
+
+    /// Обоснование повышения альтернативы: только реальные счётчики обеих тем
+    static func demotionReasoning(promoted: ThematicConcept, demoted: ThematicConcept) -> String {
+        let basis = promoted.quoteSource == .modelQuote
+            ? "дословные реплики модели"
+            : "строки по слову темы вместо реплик модели"
+        return "Тема «\(promoted.word)» поднята главной: у «\(demoted.word)» не подтверждена ни одна из "
+            + "\(demoted.evidenceQuotes.count) реплик, а у «\(promoted.word)» подтверждено строк: "
+            + "\(promoted.groundedQuotes.count) (источник: \(basis))."
+    }
+
+    /// Сегменты-носители слова темы: полное совпадение для коротких слов и 5-буквенный стемм
+    /// для длинных — без `contains`-ветки `wordsMatch`, ловящей предлог «в» внутри слова
+    static func themeWordCarriers(of word: String, in transcript: Transcript) -> [TranscriptSegment] {
+        guard let rule = themeWordRule(of: word) else { return [] }
+        var hits: [(segment: TranscriptSegment, matches: Int)] = []
+        for seg in transcript.segments {
+            // галлюцинации Whisper и однословные обрывки тему подтвердить не могут
+            guard !TranscriptSuspicion.isSuspicious(seg) else { continue }
+            let tokens = normalized(seg.text).split(separator: " ").map(String.init)
+            guard tokens.count >= minEvidenceQuoteWords else { continue }
+            let matches = tokens.filter { rule.exact ? $0 == rule.pattern : $0.hasPrefix(rule.pattern) }.count
+            guard matches > 0 else { continue }
+            hits.append((seg, matches))
+        }
+        // сильные носители раньше, при равной силе — хронология фильма
+        hits.sort {
+            if $0.matches != $1.matches { return $0.matches > $1.matches }
+            return $0.segment.start < $1.segment.start
+        }
+        return hits.map(\.segment)
+    }
+
+    /// Чем сверяем слово темы: короче стемма — целиком, иначе префикс ловит чужие слова
+    /// («долг»→«долгий», «цена»→«центр»), а тема из 3 букв («Эго») не получала носителей вовсе
+    private static func themeWordRule(of word: String) -> ThemeWordRule? {
+        guard let first = normalized(word).split(separator: " ").first.map(String.init),
+              first.count >= minThemeWordChars else { return nil }
+        if first.count < minThemeStemChars {
+            return ThemeWordRule(pattern: first, exact: true)
+        }
+        return ThemeWordRule(pattern: String(first.prefix(minThemeStemChars)), exact: false)
+    }
+
+    private struct ThemeWordRule {
+        let pattern: String
+        let exact: Bool
+        var label: String { exact ? "полное совпадение «\(pattern)»" : "стемм «\(pattern)»" }
+    }
+
+    /// Дословные строки носителей: не длиннее 8 слов, без повторов
+    private static func verbatimLines(from segments: [TranscriptSegment], limit: Int) -> [String] {
+        var lines: [String] = []
+        var seen: Set<String> = []
+        for seg in segments {
+            let text = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let line = verbatimPrefix(of: text, maxWords: maxEvidenceQuoteWords)
+            guard !line.isEmpty else { continue }
+            let key = normalized(line)
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+            lines.append(line)
+            if lines.count >= limit { break }
+        }
+        return lines
+    }
+
+    /// Дословный префикс строки транскрипта: обрезаем по оригинальным символам,
+    /// сохраняя знаки препинания, — хранимое остаётся цитатой из транскрипта
+    private static func verbatimPrefix(of text: String, maxWords: Int) -> String {
+        let tokens = text.split(whereSeparator: { $0.isWhitespace })
+        guard tokens.count > maxWords else { return text }
+        return String(text[..<tokens[maxWords - 1].endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Нормализация нужна для ключей дедупликации и разбивки слова темы; совпадение
+    /// реплик модели ищет TranscriptMomentSearchService.locateQuote, не второй матчер
+    private static func normalized(_ text: String) -> String {
+        var result = ""
+        for char in text.lowercased() {
+            result.append(char.isLetter || char.isNumber ? char : " ")
+        }
+        return result.split(separator: " ").joined(separator: " ")
     }
 }

@@ -196,10 +196,19 @@ struct DefaultLongformDescriptionGenerator: LongformDescriptionGenerating {
         }
         sections.append(manifesto)
 
-        // 2. Драматургический разбор фильма (arc.summary)
+        // 1.5 Проверенная транскриптом реплика с атрибуцией — ровно то, что на интро-карточке;
+        // без подтверждённой строки выдуманная «цитата» в описание не попадает
+        let verifiedQuote = (arc.introQuote ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "«»\"\" \n\t"))
+        if !verifiedQuote.isEmpty {
+            let attribution = isKnownMovie ? " — из фильма «\(movieTitle)»" : ""
+            sections.append("«\(verifiedQuote)»\(attribution)")
+        }
+
+        // 2. Формулировка эссе (arc.summary — служебная строка вида «Сквозное 4-актное эссе
+        // «Тема» по фильму «Фильм»», а не разбор, поэтому подпись по факту)
         let summary = arc.summary.trimmingCharacters(in: .whitespacesAndNewlines)
         if !summary.isEmpty {
-            sections.append("Драматургический разбор фильма:\n\(summary)")
+            sections.append("Об этом эссе:\n\(summary)")
         }
 
         // 3. Структура эссе по актам с драматическими битами (act.dramaticBeat)

@@ -11,10 +11,16 @@ struct EssayActCompositionService: Sendable {
     static let requestTimeoutSeconds: TimeInterval = 120   // на один акт
     static let maxMenuCandidates = 20
     static let budgetFillMinimum = 0.85
-    static let budgetFillMaximum = 1.00
+    /// Дискретные сцены не складываются ровно в 100% бюджета: без запаса 85–100% недостижим.
+    /// 780×1.05 = 819с + механический хвост ≤ 45с ⇒ эссе остаётся в коридоре 8–15 мин (≤900с).
+    static let budgetFillMaximum = 1.05
     static let overlapBufferSeconds = 25.0   // паритет с LongformNarrativeDirector.overlapsAny
     static let menuCharBudget = 6_500
     static let windowedContextChars = 2_000
+    /// Доля совпадений слов тэглайна акта со слоганом темы/другим актом (максимум Jaccard
+    /// и включение-подобия), при которой тэглайн считается переписанным, а не новым.
+    static let taglineSimilarityReject = 0.5
+    static let taglineMaximumCharacters = 60
 
     private static let logger = Logger(subsystem: "app.shortcast", category: "EssayActComposition")
     private static let maxAttempts = 3
@@ -27,7 +33,7 @@ struct EssayActCompositionService: Sendable {
 
     // MARK: - Планировщик окон (статики)
 
-    /// Окна актов из бит-карты: 4 контiguous-группы битов, чьи доли хронометража ближе всех
+    /// Окна актов из бит-карты: 4 непрерывные группы битов, чьи доли хронометража ближе всех
     /// к каноническим долям актов; окно = доля ± 10% фильма. nil → легаси-окна (фолбэк).
     static func actWindows(from beats: [FilmBeat], totalMovieDuration: Double,
                            filmDuration: Double?) -> [ClosedRange<Double>]? {
@@ -248,15 +254,19 @@ struct EssayActCompositionService: Sendable {
 
     /// Жёсткая механическая валидация выбора LLM — правила §3 по порядку:
     /// (1) существование id + дубликаты; (2) культ-флаги: вставка расширенного кандидата
-    /// в хронологическую позицию, если суммарно ≤ 100% бюджета; (3) дедуп пересечений
-    /// с буфером 25с; (4) переполнение — снос с конца порядка LLM; (5) недобор < 85% —
+    /// в хронологическую позицию, если суммарно ≤ budgetFillMaximum бюджета; (3) дедуп
+    /// пересечений с буфером 25с; (4) переполнение — снос с конца порядка LLM, кроме
+    /// единственного носителя K-флага; (5) недобор < 85% —
     /// докидка по score desc; (6) финальная завершённость мысли акта 4. Валидатор никогда
     /// не изобретает таймкоды и не пересекает границы (правило 7 — они уже нарезаны).
     /// `sceneTexts` (id → полный текст сцены) нужен правилу 6: превью кандидата обрезано
-    /// на 200 символах и почти всегда «незавершено» само по себе.
+    /// на 200 символах и почти всегда «незавершено» само по себе. `conceptTagline` и
+    /// `takenTaglines` (дефолты сохраняют компиляцию старых тестов) нужны правилу 9: тэглайн акта
+    /// обязан описывать его сцены, а не пересказывать слоган темы или подзаголовок соседа.
     static func validate(selection: ActCompositionSelection?, candidates: [SceneCandidate],
                          cultMoments: [CultMoment], budget: Double, actType: LongformActType,
-                         sceneTexts: [Int: String] = [:])
+                         sceneTexts: [Int: String] = [:], conceptTagline: String? = nil,
+                         takenTaglines: Set<String> = [])
         -> (segments: [TimeSegment], tagline: String?, dropped: Int, filledPercent: Double)? {
         guard let selection, budget > 0 else { return nil }
         let byID = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -278,19 +288,19 @@ struct EssayActCompositionService: Sendable {
         for k in selection.cultMomentIDs {
             let momentIndex = k - 1
             guard cultMoments.indices.contains(momentIndex) else {
-                Self.logger.notice("validate: культ-флаг K\(k) вне массива моментов — сброшен")
+                Self.logger.notice("validate: культ-флаг K\(k, privacy: .public) вне массива моментов — сброшен")
                 continue
             }
             let carrier = candidates.first { $0.isCultExpansion && $0.cultMomentIndexes.contains(momentIndex) }
                 ?? candidates.first { $0.cultMomentIndexes.contains(momentIndex) }
             guard let carrier else {
-                Self.logger.notice("validate: у K\(k) нет кандидата-носителя в меню — флаг сброшен")
+                Self.logger.notice("validate: у K\(k, privacy: .public) нет кандидата-носителя в меню — флаг сброшен")
                 continue
             }
             guard !order.contains(where: { $0.id == carrier.id }) else { continue }
             let currentTotal = order.reduce(0.0) { $0 + $1.duration }
             guard currentTotal + carrier.duration <= budget * budgetFillMaximum else {
-                Self.logger.notice("validate: культ-сцена K\(k) не влезает в бюджет — флаг сброшен")
+                Self.logger.notice("validate: культ-сцена K\(k, privacy: .public) не влезает в бюджет — флаг сброшен")
                 continue
             }
             let position = order.firstIndex { $0.range.start > carrier.range.start } ?? order.count
@@ -308,11 +318,18 @@ struct EssayActCompositionService: Sendable {
         }
         order = kept
 
-        // (4) переполнение: снос с конца (последняя сцена — наименее критична по мысли модели)
+        // (4) переполнение: снос с конца порядка LLM, но единственный носитель запрошенного
+        // K-флага защищён; когда снимать нечего, перелёт остаётся (ветка break — одна строка).
         var total = order.reduce(0.0) { $0 + $1.duration }
         while total > budget * budgetFillMaximum, !order.isEmpty {
-            total -= order.last!.duration
-            order.removeLast()
+            let protected = soleCultCarrierIDs(in: order, requested: selection.cultMomentIDs)
+            guard let victimIndex = order.indices.last(where: { !protected.contains(order[$0].id) })
+            else {
+                Self.logger.notice("\(Self.overfillNotice(total: total, budget: budget, protectedIDs: Array(protected)), privacy: .public)")
+                break
+            }
+            total -= order[victimIndex].duration
+            order.remove(at: victimIndex)
         }
         guard !order.isEmpty else { return nil }
 
@@ -357,14 +374,93 @@ struct EssayActCompositionService: Sendable {
                 }) {
                     let scene = order.remove(at: best)
                     order.append(scene)
-                    Self.logger.notice("validate: финальная сцена не завершала мысль — в конец двигается кандидат [\(scene.id)]")
+                    Self.logger.notice("validate: финальная сцена не завершала мысль — в конец двигается кандидат [\(scene.id, privacy: .public)]")
                 }
             }
         }
 
         let segments = order.map { TimeSegment(start: $0.range.start, end: $0.range.end) }
-        let tagline = selection.tagline.map { $0.trimmed }.flatMap { $0.isEmpty ? nil : String($0.prefix(60)) }
+        let tagline = sanitizeTagline(selection.tagline, conceptTagline: conceptTagline,
+                                      taken: takenTaglines)
         return (segments, tagline, dropped, total / budget)
+    }
+
+    /// Id кандидатов, которые остаются единственными носителями запрошенных K-флагов:
+    /// переполнение их не трогает, пока в порядке есть хотя бы один незащищённый футаж.
+    private static func soleCultCarrierIDs(in order: [SceneCandidate], requested: [Int]) -> Set<Int> {
+        var protected: Set<Int> = []
+        for flag in requested {
+            let carriers = order.filter { $0.cultMomentIndexes.contains(flag - 1) }
+            if carriers.count == 1 { protected.insert(carriers[0].id) }
+        }
+        return protected
+    }
+
+    /// Строка переполнения, которое нечем снять: числа обязательны, формат — один вызов на
+    /// событие (статик, чтобы тесты проверяли строку без os_log).
+    static func overfillNotice(total: Double, budget: Double, protectedIDs: [Int]) -> String {
+        let percent = Int((total / budget * 100).rounded())
+        let ceiling = Int((budgetFillMaximum * 100).rounded())
+        let kept = protectedIDs.sorted().map(String.init).joined(separator: ",")
+        return "validate: переполнение \(percent)% при потолке \(ceiling)% — единственный носитель K [\(kept)] не снят"
+    }
+
+    // MARK: - Тэглайн акта (статик, D9)
+
+    /// Тэглайн акта — третья строка карточки; он обязан описывать СЦЕНЫ акта. Копия слогана
+    /// темы (целиком, по кускам или переставленными словами) и дубль подзаголовка другого
+    /// акта отвергаются с логом: nil ⇒ карточка честная без третьей строки.
+    static func sanitizeTagline(_ tagline: String?, conceptTagline: String?, taken: Set<String>) -> String? {
+        guard let raw = tagline?.trimmed, !raw.isEmpty else { return nil }
+        let capped = String(raw.prefix(taglineMaximumCharacters))
+        let words = Set(taglineWords(capped))
+        guard !words.isEmpty else { return nil }
+
+        if let concept = conceptTagline?.trimmed, !concept.isEmpty {
+            let match = taglineMatch(words, Set(taglineWords(concept)))
+            if match >= taglineSimilarityReject {
+                logger.notice("tagline акта отвергнут «\(capped, privacy: .public)» — совпадение со слоганом темы \(Int((match * 100).rounded()), privacy: .public)% слов (порог \(Int((taglineSimilarityReject * 100).rounded()), privacy: .public)%)")
+                return nil
+            }
+        }
+        for other in taken.sorted() {
+            let match = taglineMatch(words, Set(taglineWords(other)))
+            if match >= taglineSimilarityReject {
+                logger.notice("tagline акта отвергнут «\(capped, privacy: .public)» — дубль подзаголовка другого акта «\(other, privacy: .public)»: \(Int((match * 100).rounded()), privacy: .public)% совпадений (порог \(Int((taglineSimilarityReject * 100).rounded()), privacy: .public)%)")
+                return nil
+            }
+        }
+        return capped
+    }
+
+    /// Нормализация слов — как TranscriptMomentSearchService.normalize: буквы/цифры остаются,
+    /// всё остальное схлопывается в один пробел (дублирование сознательное: тот метод приватный
+    /// и чужого пакета).
+    private static func taglineWords(_ text: String) -> [String] {
+        var result = ""
+        for char in text.lowercased() {
+            result.append(char.isLetter || char.isNumber ? char : " ")
+        }
+        return result.split(separator: " ").map(String.init)
+    }
+
+    /// Мера копирования: Jaccard ловит цельную копию и перестановку, а включение-подобие
+    /// (пересечение по меньшему множеству) — кусок длинного слогана: 4 слова из 9 дают
+    /// Jaccard 0.44 и проходили мимо гейта.
+    private static func taglineMatch(_ left: Set<String>, _ right: Set<String>) -> Double {
+        max(taglineSimilarity(left, right), taglineContainment(left, right))
+    }
+
+    private static func taglineSimilarity(_ left: Set<String>, _ right: Set<String>) -> Double {
+        let union = left.union(right)
+        guard !union.isEmpty else { return 1.0 }
+        return Double(left.intersection(right).count) / Double(union.count)
+    }
+
+    private static func taglineContainment(_ left: Set<String>, _ right: Set<String>) -> Double {
+        let smaller = min(left.count, right.count)
+        guard smaller > 0 else { return 0 }
+        return Double(left.intersection(right).count) / Double(smaller)
     }
 
     // MARK: - Парсер выбора (статик)
@@ -402,28 +498,52 @@ struct EssayActCompositionService: Sendable {
 
     // MARK: - Промпты (статики)
 
+    /// Промпт акта. `hasCultMoments` (= !actCultMoments.isEmpty у вызывающего кода) обязан
+    /// соответствовать меню: пустой список с обещанным полем "cultMoments" заставлял модель
+    /// выдумывать K-флаги (12 строк «культ-флаг K… вне массива моментов» за 3 прогона).
+    /// Пустой `actBeat` (договор с пакетом C: до монтажа dramaticBeat = "") — строки
+    /// «ЗАДАЧА АКТА» в промпте не бывает вовсе; порядок задают тип акта, бюджет и окно.
     static func composeActSystemPrompt(actType: LongformActType, actTitle: String, actBeat: String,
                                        movieTitle: String, concept: ThematicConcept,
-                                       budget: Double, menuText: String, windowContext: String) -> String {
+                                       budget: Double, menuText: String, windowContext: String,
+                                       hasCultMoments: Bool = true) -> String {
         let budgetInt = Int(budget.rounded())
         let minimumInt = Int((budget * budgetFillMinimum).rounded())
-        return """
-        Ты — монтажёр-режиссёр видео-эссе. Собери АКТ \(romanNumeral(for: actType)) «\(actTitle)» \
-        эссе «\(concept.word)» по фильму «\(movieTitle)».
-        ТЕМА: слоган «\(concept.tagline)» / философский тезис: \(concept.philosophicalPremise)
-        ЗАДАЧА АКТА (dramaticBeat): \(actBeat)
-        БЮДЖЕТ АКТА: ≈\(budgetInt)с; выбранные сцены в сумме ДОЛЖНЫ дать 85–100% бюджета (\(minimumInt)–\(budgetInt)с).
-        \(menuText)
+        let maximumInt = Int((budget * budgetFillMaximum).rounded())
+        let percentMinimum = Int((budgetFillMinimum * 100).rounded())
+        let percentMaximum = Int((budgetFillMaximum * 100).rounded())
+        let cultRule = hasCultMoments
+            ? "Включай культовые сцены (КУЛЬТ), если не ломают ритм."
+            : "Культ-моментов, подтверждённых транскриптом, в этом окне нет — верни \"cultMoments\": []"
+        let cultField = hasCultMoments ? "\"cultMoments\": [1]" : "\"cultMoments\": []"
 
-        КОНТЕКСТ ОКНА АКТА (срез диалогов, только для понимания, не для выбора):
-        \(windowContext)
-
-        Выбери 2–5 сцен и СТРОГО УПОРЯДОЧИ их по драматургии акта (порядок = порядок в эссе).
-        Включай культовые сцены (КУЛЬТ), если не ломают ритм. Не выдумывай id, таймкоды, имена \
-        и события вне списков. Сначала в "reasoning" коротко обоснуй выбор (2-3 предложения).
-        ФОРМАТ — СТРОГО валидный JSON без markdown:
-        {"reasoning": "...", "scenes": [2, 1, 5], "cultMoments": [1], "tagline": "подзаголовок акта ≤ 60 символов"}
-        """
+        var lines: [String] = [
+            "Ты — монтажёр-режиссёр видео-эссе. Собери АКТ \(romanNumeral(for: actType)) «\(actTitle)» "
+                + "эссе «\(concept.word)» по фильму «\(movieTitle)».",
+            "ТЕМА: слоган «\(concept.tagline)» / философский тезис: \(concept.philosophicalPremise)"
+        ]
+        if !actBeat.trimmed.isEmpty {
+            lines.append("ЗАДАЧА АКТА (dramaticBeat): \(actBeat)")
+        }
+        lines.append(contentsOf: [
+            "ТЭГЛАЙН АКТА: tagline ≤ 60 символов, обязан описывать СЦЕНЫ этого акта; "
+                + "ЗАПРЕЩЕНО повторять слоган темы «\(concept.tagline)» целиком, по кускам или "
+                + "переставленными словами; ЗАПРЕЩЕНО повторять подзаголовок другого акта.",
+            "БЮДЖЕТ АКТА: ≈\(budgetInt)с; выбранные сцены в сумме ДОЛЖНЫ дать "
+                + "\(percentMinimum)–\(percentMaximum)% бюджета (\(minimumInt)–\(maximumInt)с).",
+            menuText,
+            "",
+            "КОНТЕКСТ ОКНА АКТА (срез диалогов, только для понимания, не для выбора):",
+            windowContext,
+            "",
+            "Выбери 2–5 сцен и СТРОГО УПОРЯДОЧИ их по драматургии акта (порядок = порядок в эссе).",
+            "\(cultRule) Не выдумывай id, таймкоды, имена и события вне списков. "
+                + "Сначала в \"reasoning\" коротко обоснуй выбор (2-3 предложения).",
+            "ФОРМАТ — СТРОГО валидный JSON без markdown:",
+            "{\"reasoning\": \"...\", \"scenes\": [2, 1, 5], \(cultField), "
+                + "\"tagline\": \"подзаголовок акта ≤ 60 символов\"}"
+        ])
+        return lines.joined(separator: "\n")
     }
 
     static func composeActUserPrompt(actType: LongformActType) -> String {
@@ -444,7 +564,7 @@ struct EssayActCompositionService: Sendable {
     /// Один LLM-вызов на акт. nil → вызывающий код уходит на эвристику акта (тихий фолбэк).
     func composeAct(actType: LongformActType, actTitle: String, actBeat: String, movieTitle: String,
                     concept: ThematicConcept, menuText: String, windowContext: String,
-                    budget: Double, llm: ModelContainer?) async -> ActCompositionSelection? {
+                    budget: Double, llm: ModelContainer?, hasCultMoments: Bool = true) async -> ActCompositionSelection? {
         guard let llm else { return nil }
         let menu = menuText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !menu.isEmpty else { return nil }
@@ -453,7 +573,8 @@ struct EssayActCompositionService: Sendable {
             group.addTask {
                 await self.generate(actType: actType, actTitle: actTitle, actBeat: actBeat,
                                     movieTitle: movieTitle, concept: concept, menuText: menu,
-                                    windowContext: windowContext, budget: budget, llm: llm)
+                                    windowContext: windowContext, budget: budget, llm: llm,
+                                    hasCultMoments: hasCultMoments)
             }
             group.addTask {
                 try? await Task.sleep(nanoseconds: UInt64(Self.requestTimeoutSeconds * 1_000_000_000))
@@ -468,7 +589,7 @@ struct EssayActCompositionService: Sendable {
     private func generate(actType: LongformActType, actTitle: String, actBeat: String,
                           movieTitle: String, concept: ThematicConcept, menuText: String,
                           windowContext: String, budget: Double,
-                          llm: ModelContainer) async -> ActCompositionSelection? {
+                          llm: ModelContainer, hasCultMoments: Bool = true) async -> ActCompositionSelection? {
         // Thinking OFF: в maxKVSize 8192 нет места под thinking поверх ~5k префилла;
         // обязательное поле "reasoning" даёт модели явное рассуждение «в полосе».
         let params = GenerateParameters(
@@ -481,7 +602,8 @@ struct EssayActCompositionService: Sendable {
 
         let instructions = Self.composeActSystemPrompt(
             actType: actType, actTitle: actTitle, actBeat: actBeat, movieTitle: movieTitle,
-            concept: concept, budget: budget, menuText: menuText, windowContext: windowContext)
+            concept: concept, budget: budget, menuText: menuText, windowContext: windowContext,
+            hasCultMoments: hasCultMoments)
         let userPrompt = Self.composeActUserPrompt(actType: actType)
 
         for attempt in 1...Self.maxAttempts {
@@ -501,14 +623,14 @@ struct EssayActCompositionService: Sendable {
                 Self.logger.warning("composeAct stream FAILED: \(String(describing: type(of: error)), privacy: .public) — \(error.localizedDescription, privacy: .public)")
                 return nil
             }
-            Self.logger.notice("composeAct \(actType.rawValue, privacy: .public): output (attempt \(attempt), \(raw.count) chars)")
+            Self.logger.notice("composeAct \(actType.rawValue, privacy: .public): output (attempt \(attempt, privacy: .public), \(raw.count, privacy: .public) chars)")
 
             if let selection = Self.parseSelection(from: raw) {
                 Self.logger.notice("composeAct \(actType.rawValue, privacy: .public): сцены \(selection.orderedSceneIDs.map(String.init).joined(separator: ","), privacy: .public)")
                 return selection
             }
         }
-        Self.logger.notice("composeAct \(actType.rawValue, privacy: .public): все \(Self.maxAttempts) попытки дали невалидный JSON — фолбэк на эвристику акта")
+        Self.logger.notice("composeAct \(actType.rawValue, privacy: .public): все \(Self.maxAttempts, privacy: .public) попытки дали невалидный JSON — фолбэк на эвристику акта")
         return nil
     }
 }

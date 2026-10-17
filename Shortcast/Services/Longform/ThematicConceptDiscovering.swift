@@ -24,8 +24,9 @@ protocol ThematicConceptDiscovering: Sendable {
         modelManager: ModelManager?
     ) async throws -> [ThematicConcept]
 
-    /// Возвращает качественные темы по умолчанию, если модель недоступна или запрос завершился сбоем
-    func fallbackConcepts(for movieTitle: String, genres: [String]) -> [ThematicConcept]
+    /// Возвращает качественные темы по умолчанию, если модель недоступна или запрос завершился
+    /// сбоем. Только жанры: per-film фолбэков в продукте больше нет.
+    func fallbackConcepts(genres: [String]) -> [ThematicConcept]
 }
 
 extension ThematicConceptDiscovering {
@@ -59,9 +60,5 @@ extension ThematicConceptDiscovering {
             forceAI: forceAI,
             modelManager: modelManager
         )
-    }
-
-    func fallbackConcepts(for movieTitle: String) -> [ThematicConcept] {
-        fallbackConcepts(for: movieTitle, genres: [])
     }
 }

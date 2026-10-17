@@ -867,15 +867,9 @@ struct LongformActEditorView: View {
             ))
         }
 
-        let updatedArc = LongformNarrativeArc(
-            id: arc.id,
-            movieTitle: arc.movieTitle,
-            concept: arc.concept,
-            acts: updatedActs,
-            summary: arc.summary,
-            mood: arc.mood,
-            cultMoments: arc.cultMoments
-        )
+        // Правим только `acts`: introQuote/wordlessSpans/textsGrounded должны пережить ручную
+        // правку, иначе следующий рендер пересоберёт тексты с llm = nil и затирает её
+        let updatedArc = EssayTextGroundingService.applyingManualActEdits(updatedActs, to: arc)
 
         onApply(updatedArc)
     }

@@ -47,6 +47,14 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
     var mood: String
     /// Подтверждённые культовые моменты, влиявшие на отбор сцен (сохраняются для пересборок)
     var cultMoments: [CultMoment]
+    /// Интро-реплика, подтверждённая поиском по транскрипту (дословная строка фильма).
+    /// nil — на карточке показывается тезис эссе без кавычек, никогда выдуманная «цитата».
+    var introQuote: String?
+    /// Интервалы без осмысленной речи (безмолвный финал): субтитры внутри них не сжигаются.
+    var wordlessSpans: [TimeSegment]
+    /// Тексты актов собраны из реального монтажа: повторный перерендер их не переписывает
+    /// и не затирает ручные правки пользователя.
+    var textsGrounded: Bool
 
     var segments: [TimeSegment] {
         acts.flatMap(\.segments)
@@ -58,6 +66,7 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, movieTitle, concept, acts, summary, mood, cultMoments
+        case introQuote, wordlessSpans, textsGrounded
     }
 
     init(
@@ -67,7 +76,10 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
         acts: [LongformAct],
         summary: String,
         mood: String = "dramatic",
-        cultMoments: [CultMoment] = []
+        cultMoments: [CultMoment] = [],
+        introQuote: String? = nil,
+        wordlessSpans: [TimeSegment] = [],
+        textsGrounded: Bool = false
     ) {
         self.id = id
         self.movieTitle = movieTitle
@@ -76,6 +88,9 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
         self.summary = summary
         self.mood = mood
         self.cultMoments = cultMoments
+        self.introQuote = introQuote
+        self.wordlessSpans = wordlessSpans
+        self.textsGrounded = textsGrounded
     }
 
     init(from decoder: Decoder) throws {
@@ -87,5 +102,8 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
         summary = try container.decode(String.self, forKey: .summary)
         mood = try container.decode(String.self, forKey: .mood)
         cultMoments = try container.decodeIfPresent([CultMoment].self, forKey: .cultMoments) ?? []
+        introQuote = try container.decodeIfPresent(String.self, forKey: .introQuote)
+        wordlessSpans = try container.decodeIfPresent([TimeSegment].self, forKey: .wordlessSpans) ?? []
+        textsGrounded = try container.decodeIfPresent(Bool.self, forKey: .textsGrounded) ?? false
     }
 }

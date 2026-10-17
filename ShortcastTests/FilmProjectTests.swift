@@ -195,4 +195,59 @@ struct FilmProjectTests {
         )
         #expect(legacyShape.tagline == nil)
     }
+
+    /// Форма арки ДО полей заземления (introQuote/wordlessSpans/textsGrounded) — только
+    /// те ключи, что писались в JSON ранее: декодер обязан принять её с дефолтами.
+    private struct LegacyArcPayload: Encodable {
+        let id: String
+        let movieTitle: String
+        let concept: ThematicConcept
+        let acts: [LongformAct]
+        let summary: String
+        let mood: String
+    }
+
+    @Test("Легаси-арка без полей заземления декодируется с дефолтами и проходит roundtrip")
+    func testLongformArcLegacyGroundingFields() throws {
+        let legacy = LegacyArcPayload(
+            id: "arc-legacy",
+            movieTitle: "Старый фильм",
+            concept: ThematicConcept(
+                word: "Судьба",
+                tagline: "Случайных встреч не бывает.",
+                philosophicalPremise: "Каждый выбор предопределён.",
+                suggestedTitle: "Ты когда-нибудь задумывался?"
+            ),
+            acts: [
+                LongformAct(
+                    type: .hook,
+                    title: "Иллюзия комфорта",
+                    dramaticBeat: "Вещи начинают владеть тобой",
+                    segments: [TimeSegment(start: 10.0, end: 70.0)]
+                )
+            ],
+            summary: "Сквозное эссе",
+            mood: "dramatic"
+        )
+        let legacyData = try JSONEncoder().encode(legacy)
+        let decoded = try JSONDecoder().decode(LongformNarrativeArc.self, from: legacyData)
+
+        #expect(decoded.introQuote == nil)
+        #expect(decoded.wordlessSpans.isEmpty)
+        #expect(decoded.textsGrounded == false)
+        #expect(decoded.cultMoments.isEmpty)
+        #expect(decoded.acts.first?.tagline == nil)
+
+        // Roundtrip уже с новыми полями: значения сохраняются дословно
+        var grounded = decoded
+        grounded.introQuote = "в любой игре всегда есть соперник"
+        grounded.wordlessSpans = [TimeSegment(start: 4000.0, end: 4020.0)]
+        grounded.textsGrounded = true
+
+        let restored = try JSONDecoder().decode(LongformNarrativeArc.self, from: try JSONEncoder().encode(grounded))
+        #expect(restored == grounded)
+        #expect(restored.introQuote == "в любой игре всегда есть соперник")
+        #expect(restored.wordlessSpans == [TimeSegment(start: 4000.0, end: 4020.0)])
+        #expect(restored.textsGrounded == true)
+    }
 }

@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import MLXLMCommon
 import OSLog
 
 /// Реализация координатора сборки длинных видео Shortcast Cinema (SOLID)
@@ -38,14 +39,14 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
         concept: ThematicConcept,
         audioSettings: LongformAudioSettings,
         existingArc: LongformNarrativeArc? = nil,
-        llmActs: [LongformActDescriptor]? = nil,
         cultMoments: [CultMoment] = [],
         workingDirectory: URL? = nil,
-        progressHandler: (@Sendable (Double, String) -> Void)? = nil
+        progressHandler: (@Sendable (Double, String) -> Void)? = nil,
+        essayLLM: ModelContainer? = nil
     ) async throws -> LongformBuildResult {
 
         // 1. Построение или переиспользование 4-актной драматургической арки
-        let arc: LongformNarrativeArc
+        var arc: LongformNarrativeArc
         if let existing = existingArc {
             progressHandler?(0.10, "Использование утвержденного монтажа «\(concept.word)»...")
             arc = existing
@@ -56,8 +57,19 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
                 concept: concept,
                 movieTitle: movieTitle,
                 targetDuration: 780.0,
-                llmActs: llmActs,
                 cultMoments: cultMoments
+            )
+        }
+
+        // Тексты эссе пишутся по ГОТОВОМУ монтажу, поэтому стадия идёт после резолва арки
+        // и до таймлайна; textsGrounded делает её идемпотентной для перерендеров и правок ревью
+        if !arc.textsGrounded {
+            progressHandler?(0.16, "Заземление названий актов и интро-реплики по монтажу...")
+            arc = await EssayTextGroundingService.apply(
+                to: arc,
+                transcript: transcript,
+                movieTitle: arc.movieTitle,
+                llm: essayLLM
             )
         }
 
@@ -90,6 +102,7 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
         let introPadding: Double = audioSettings.coldOpenEnabled ? 2.5 : 0.0
         var insertTime = CMTime(seconds: introPadding, preferredTimescale: 600)
         var timedPhrases: [TimedSubtitlePhrase] = []
+        var droppedWordlessPhrases = 0
         var sceneCutPoints: [Double] = [introPadding]
         var cutTransitions: [LongformCutTransition] = []
         var actStartTimes: [Double] = []
@@ -145,6 +158,12 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
                     $0.end > segment.start && $0.start < segment.end
                 }
                 for s in matchingSegments {
+                    // Безмолвный финал остаётся безмолвным: субтитр из garbage-распознавания
+                    // внутри wordlessSpans не сжигаем
+                    if arc.wordlessSpans.contains(where: { $0.end > s.start && $0.start < s.end }) {
+                        droppedWordlessPhrases += 1
+                        continue
+                    }
                     let phraseStart = max(insertedStart, insertedStart + (s.start - segment.start))
                     let phraseEnd = min(insertedEnd, insertedStart + (s.end - segment.start))
                     if phraseEnd > phraseStart {
@@ -154,6 +173,10 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
 
                 insertTime = CMTimeAdd(insertTime, durationCM)
             }
+        }
+
+        if droppedWordlessPhrases > 0 {
+            Self.logger.notice("субтитры: \(droppedWordlessPhrases, privacy: .public) фраз(ы) отброшено в \(arc.wordlessSpans.count, privacy: .public) безмолвных интервалах — озвучка Whisper там не сжигается")
         }
 
         // Кинематографический хвост послевкусия (Outro Tail): 4.0 секунды черного экрана
@@ -325,7 +348,8 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
             acts: arc.acts,
             actStartTimes: actStartTimes,
             totalDuration: totalDuration,
-            movieTitle: arc.movieTitle
+            movieTitle: arc.movieTitle,
+            introQuote: arc.introQuote
         )
 
         // Подложка глубокого чёрного цвета (YUV Black Fix — предотвращает появление зелёных полос)
@@ -447,11 +471,14 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
         // 6. Генерация кинематографической обложки YouTube Thumbnail (1920x1080)
         progressHandler?(0.95, "Создание обложки YouTube 1080p...")
         let thumbOutputURL = exportDir.appendingPathComponent("thumbnail_\(concept.word.lowercased())_\(UUID().uuidString.prefix(6)).jpg")
+        // Название берём из арки: после правки названия на пересборке обложка, описание и
+        // экран обязаны называть один и тот же фильм (каталог по-прежнему по параметру)
+        let titledMovie = arc.movieTitle
         let thumbnail = try? await thumbnailGenerator.generateThumbnail(
             sourceAsset: sourceAsset,
             segments: segments,
             concept: concept,
-            movieTitle: movieTitle,
+            movieTitle: titledMovie,
             outputURL: thumbOutputURL,
             excludedTime: nil
         )
@@ -461,7 +488,7 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
         // 7. Формирование вирусных метаданных
         progressHandler?(0.98, "Генерация упаковки YouTube...")
         let metadata = LongformMetadataGenerator.generate(
-            movieTitle: movieTitle,
+            movieTitle: titledMovie,
             concept: concept,
             arc: arc
         )

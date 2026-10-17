@@ -345,41 +345,39 @@ struct EssaySceneCandidateMenuTests {
         #expect(Array(arc.acts[3].segments.suffix(terminals.count)) == terminals.map(\.clip))
     }
 
-    // MARK: - resolveActDescriptors
+    // MARK: - honestActDescriptors
 
-    @Test("resolveActDescriptors предпочитает валидные LLM-названия, мусор → адаптивный фолбэк")
-    func testResolveActDescriptors() {
-        let concept = makeConcept()
-        let llmActs: [LongformActDescriptor] = [
-            LongformActDescriptor(type: .hook, title: "Зов глубины", beat: "Завязка у воды"),
-            LongformActDescriptor(type: .downfall, title: "Первый шторм", beat: "Падение"),
-            LongformActDescriptor(type: .struggle, title: "Против течения", beat: "Борьба"),
-            LongformActDescriptor(type: .catharsis, title: "Тихий берег", beat: "Катарсис")
+    @Test("До монтажа биты пустые: название = тип акта, ноль заглушек-прозы")
+    func testHonestActDescriptorsBeforeMontage() {
+        let unmonted = LongformActType.allCases.map {
+            LongformAct(type: $0, title: "", dramaticBeat: "", segments: [])
+        }
+        let descriptors = LongformNarrativeDirector.honestActDescriptors(
+            acts: unmonted, transcript: makeMenuTranscript()
+        )
+        #expect(descriptors.map(\.title) == LongformActType.allCases.map(\.rawValue))
+        #expect(descriptors.allSatisfy { $0.beat.isEmpty })
+    }
+
+    @Test("После монтажа бит = первое предложение реальной реплики, безмолвный акт — заглушка")
+    func testHonestActDescriptorsFromMontagedActs() {
+        let transcript = makeMenuTranscript()
+        let acts = [
+            LongformAct(type: .hook, title: "", dramaticBeat: "", segments: [TimeSegment(start: 100.0, end: 150.0)]),
+            LongformAct(type: .downfall, title: "", dramaticBeat: "", segments: [TimeSegment(start: 300.0, end: 355.0)]),
+            LongformAct(type: .struggle, title: "", dramaticBeat: "", segments: [TimeSegment(start: 700.0, end: 760.0)]),
+            LongformAct(type: .catharsis, title: "", dramaticBeat: "", segments: [TimeSegment(start: 800.0, end: 860.0)])
         ]
-        let resolved = LongformNarrativeDirector.resolveActDescriptors(
-            llmActs: llmActs, concept: concept, movieTitle: "Несуществующий Фильм"
+        let descriptors = LongformNarrativeDirector.honestActDescriptors(
+            acts: acts, transcript: transcript
         )
-        #expect(resolved.map(\.title) == ["Зов глубины", "Первый шторм", "Против течения", "Тихий берег"])
-        #expect(resolved.map(\.beat) == ["Завязка у воды", "Падение", "Борьба", "Катарсис"])
 
-        // Невалидный набор (не канонический порядок типов) → адаптивный фолбэк
-        let broken: [LongformActDescriptor] = [
-            LongformActDescriptor(type: .downfall, title: "Не тот порядок", beat: "Бит"),
-            LongformActDescriptor(type: .hook, title: "Б", beat: "Бит"),
-            LongformActDescriptor(type: .struggle, title: "В", beat: "Бит"),
-            LongformActDescriptor(type: .catharsis, title: "Г", beat: "Бит")
-        ]
-        let adaptive = LongformNarrativeDirector.resolveActDescriptors(
-            llmActs: broken, concept: concept, movieTitle: "Несуществующий Фильм"
-        )
-        #expect(adaptive.count == 4)
-        #expect(adaptive.allSatisfy { !$0.title.isEmpty && !$0.beat.isEmpty })
-        #expect(adaptive[0].title != "Не тот порядок")
-
-        let nilResolved = LongformNarrativeDirector.resolveActDescriptors(
-            llmActs: nil, concept: concept, movieTitle: "Несуществующий Фильм"
-        )
-        #expect(nilResolved.count == 4)
-        #expect(nilResolved.allSatisfy { !$0.title.isEmpty })
+        #expect(descriptors.map(\.title) == LongformActType.allCases.map(\.rawValue))
+        #expect(descriptors[0].beat == "Море учит терпению каждую долгую минуту шторма.")
+        #expect(descriptors[1].beat == "Море требует выдержки и полной отдачи сил.")
+        #expect(descriptors[3].beat.hasPrefix("Море молчит"))
+        // Акт без реплики в первом сегменте не получает выдуманной прозы
+        #expect(descriptors[2].beat == LongformNarrativeDirector.silentActBeat)
+        #expect(LongformNarrativeDirector.unvoicedActCount(descriptors) == 1)
     }
 }

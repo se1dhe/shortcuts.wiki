@@ -1,4 +1,5 @@
 import Foundation
+import MLXLMCommon
 
 /// Результат успешной сборки длинного ролика
 struct LongformBuildResult: Sendable, Codable {
@@ -93,6 +94,8 @@ struct LongformAudioSettings: Sendable, Equatable {
 
 /// Протокол координатора сборки длинного видеоролика Shortcast Cinema
 protocol LongformPipelineCoordinating: Sendable {
+    /// `essayLLM` — контейнер директора для стадии заземления текстов (EssayTextGroundingService);
+    /// nil ⇒ тексты и интро выводятся механически из смонтированных сцен, без LLM-вызова
     func buildLongformVideo(
         sourceURL: URL,
         movieTitle: String,
@@ -100,10 +103,10 @@ protocol LongformPipelineCoordinating: Sendable {
         concept: ThematicConcept,
         audioSettings: LongformAudioSettings,
         existingArc: LongformNarrativeArc?,
-        llmActs: [LongformActDescriptor]?,
         cultMoments: [CultMoment],
         workingDirectory: URL?,
-        progressHandler: (@Sendable (Double, String) -> Void)?
+        progressHandler: (@Sendable (Double, String) -> Void)?,
+        essayLLM: ModelContainer?
     ) async throws -> LongformBuildResult
 
     func buildLongformVideo(
@@ -131,6 +134,32 @@ protocol LongformPipelineCoordinating: Sendable {
 }
 
 extension LongformPipelineCoordinating {
+    /// PRESET: сборка без LLM-стадии текстов — прежние call sites untouched
+    func buildLongformVideo(
+        sourceURL: URL,
+        movieTitle: String,
+        transcript: Transcript,
+        concept: ThematicConcept,
+        audioSettings: LongformAudioSettings,
+        existingArc: LongformNarrativeArc? = nil,
+        cultMoments: [CultMoment] = [],
+        workingDirectory: URL? = nil,
+        progressHandler: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> LongformBuildResult {
+        try await buildLongformVideo(
+            sourceURL: sourceURL,
+            movieTitle: movieTitle,
+            transcript: transcript,
+            concept: concept,
+            audioSettings: audioSettings,
+            existingArc: existingArc,
+            cultMoments: cultMoments,
+            workingDirectory: workingDirectory,
+            progressHandler: progressHandler,
+            essayLLM: nil
+        )
+    }
+
     func buildLongformVideo(
         sourceURL: URL,
         movieTitle: String,
@@ -175,7 +204,6 @@ extension LongformPipelineCoordinating {
             concept: concept,
             audioSettings: audioSettings,
             existingArc: nil,
-            llmActs: nil,
             cultMoments: cultMoments,
             workingDirectory: workingDirectory,
             progressHandler: progressHandler

@@ -874,8 +874,7 @@ final class WorkspaceModel {
                 let arc = try await narrativeDirector.buildArc(
                     from: transcript,
                     concept: concept,
-                    movieTitle: finalMovieTitle,
-                    llmActs: nil
+                    movieTitle: finalMovieTitle
                 )
                 self.stagedArc = arc
                 self.phase = .editingLongformSubtitles
@@ -1113,20 +1112,6 @@ final class WorkspaceModel {
                     }
                 }
 
-                // Адаптивные LLM-названия актов под фильм и тему; при недоступности LLM — nil и шаблонные дескрипторы
-                let llmActs: [LongformActDescriptor]?
-                if let modelManager {
-                    llmActs = await LongformActNamingService().suggestActDescriptors(
-                        movieTitle: finalMovieTitle,
-                        movieYear: detectedMovie?.year ?? "",
-                        concept: concept,
-                        modelManager: modelManager,
-                        dossier: self.currentProject?.filmDossier
-                    )
-                } else {
-                    llmActs = nil
-                }
-
                 // Культовые моменты фильма строго под УТВЕРЖДЁННУЮ тему: предложение LLM +
                 // подтверждение нечётким поиском по транскрипту (score < 40 отбрасываются).
                 // Сервисы деградируют к [] при любом сбое → тогда берём сохранённые моменты.
@@ -1195,7 +1180,7 @@ final class WorkspaceModel {
                             concept: concept,
                             movieTitle: finalMovieTitle,
                             beats: beats,
-                            llmActs: llmActs,
+                            // Тексты актов рождаются после монтажа (EssayTextGroundingService)
                             cultMoments: cultMoments,
                             filmDuration: filmDuration,
                             targetDuration: 780.0,
@@ -1211,6 +1196,14 @@ final class WorkspaceModel {
                     }
                 }
 
+                // Стадия заземления текстов работает и при выключенном AI-режиссёре:
+                // контейнер директора готовим здесь, иначе интро останется без LLM-кандидата
+                var essayLLM = directorContainer
+                if essayLLM == nil, let modelManager {
+                    await modelManager.prepareDirectorIfNeeded()
+                    essayLLM = modelManager.momentFinder.modelContainer
+                }
+
                 let coordinator = LongformPipelineCoordinator(protagonistService: self.protagonistFaceService)
                 let result = try await coordinator.buildLongformVideo(
                     sourceURL: currentJob.url,
@@ -1219,17 +1212,18 @@ final class WorkspaceModel {
                     concept: concept,
                     audioSettings: audioSettings,
                     existingArc: composedArc,
-                    llmActs: llmActs,
                     cultMoments: cultMoments,
-                    workingDirectory: workDir
-                ) { [weak self, aiPath = composedArc != nil] frac, step in
-                    // С AI-композицией стадии ИИ уже прошли (0.05–0.24) — рендер занимает 0.25–0.95
-                    let f = aiPath ? 0.25 + 0.70 * frac : frac
-                    Task { @MainActor in
-                        self?.longformBuildProgress = (f, step)
-                        self?.phase = .buildingLongform(fraction: f, step: step)
-                    }
-                }
+                    workingDirectory: workDir,
+                    progressHandler: { [weak self, aiPath = composedArc != nil] frac, step in
+                        // С AI-композицией стадии ИИ уже прошли (0.05–0.24) — рендер занимает 0.25–0.95
+                        let f = aiPath ? 0.25 + 0.70 * frac : frac
+                        Task { @MainActor in
+                            self?.longformBuildProgress = (f, step)
+                            self?.phase = .buildingLongform(fraction: f, step: step)
+                        }
+                    },
+                    essayLLM: essayLLM
+                )
                 self.longformResult = result
                 self.currentProject?.longformResult = result
                 self.currentProject?.selectedConcept = concept
@@ -1258,7 +1252,7 @@ final class WorkspaceModel {
                         if review.rating < EssayOutlineReviewService.acceptThreshold,
                            let fixedArc = EssayOutlineReviewService.applyFixes(
                             review.fixes, to: result.arc, outline: outline,
-                            actBudgets: report.actBudgets) {
+                            actBudgets: report.actBudgets, transcript: transcript) {
                             Self.log("essay review: applying fixes, rebuilding once")
                             startLongformRebuild(
                                 concept: concept,
