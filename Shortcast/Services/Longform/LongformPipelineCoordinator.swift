@@ -18,13 +18,16 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
         director: any LongformNarrativeDirecting = LongformNarrativeDirector(),
         audioMastering: any LongformAudioMasteringProtocol = LongformAudioMasteringService(),
         subtitleRenderer: any LongformSubtitleRenderingProtocol = LongformSubtitleRenderer(),
-        thumbnailGenerator: any LongformThumbnailGeneratingProtocol = LongformThumbnailGenerator(),
-        audioLooper: any SeamlessAudioLooping = SeamlessAudioLoopService.shared
+        thumbnailGenerator: (any LongformThumbnailGeneratingProtocol)? = nil,
+        audioLooper: any SeamlessAudioLooping = SeamlessAudioLoopService.shared,
+        protagonistService: ProtagonistFaceService = ProtagonistFaceService()
     ) {
         self.director = director
         self.audioMastering = audioMastering
         self.subtitleRenderer = subtitleRenderer
-        self.thumbnailGenerator = thumbnailGenerator
+        // Общий сервис протагониста (кэш принта лица героя) пробрасывается в генератор
+        // обложек: сборка и перегенерации делят один кэш — принт строится один раз.
+        self.thumbnailGenerator = thumbnailGenerator ?? LongformThumbnailGenerator(protagonistService: protagonistService)
         self.audioLooper = audioLooper
     }
 

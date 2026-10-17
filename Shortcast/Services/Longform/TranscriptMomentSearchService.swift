@@ -255,6 +255,17 @@ struct TranscriptMomentSearchService: TranscriptMomentSearchingProtocol {
     /// Порог подтверждения цитаты: «уровень ≥50% слов» существующей шкалы нечёткого поиска
     static let momentMatchThreshold: Double = 40.0
 
+    /// Доля фильма (0-1) для слов-позиций LLM: якорь безмолвных моментов без цитат
+    private static let positionHintFractions: [String: Double] = [
+        "финал": 0.96,
+        "середина": 0.50,
+        "начало": 0.08,
+        "первая треть": 0.25
+    ]
+
+    /// Оценка момента, подтверждённого якорем по позиции (без цитат в транскрипте)
+    private static let positionMatchScore: Double = 50.0
+
     /// Находит фрагмент цитаты в транскрипте нечётким поиском и возвращает
     /// непрерывный временной диапазон лучшего совпадения вместе с его оценкой
     func locateQuote(_ fragment: String, in transcript: Transcript) -> (ClosedRange<Double>, Double)? {
@@ -268,10 +279,13 @@ struct TranscriptMomentSearchService: TranscriptMomentSearchingProtocol {
         return (best.start ... best.end, best.score)
     }
 
-    /// Валидирует предложенные LLM моменты против реальной транскрипции Whisper:
-    /// для каждого момента перебирает варианты цитат, оставляет лучшее совпадение
-    /// не ниже порога (matchedRange/matchScore); моменты без подтверждения отбрасываются
-    func validateMoments(_ moments: [CultMoment], in transcript: Transcript) -> [CultMoment] {
+    /// Валидирует предложенные LLM моменты против реальной транскрипции Whisper.
+    /// Сначала — цитаты: для каждого момента перебираем варианты, оставляем лучшее
+    /// совпадение не ниже порога. Если цитата не подтвердилась, но момент позиционирован
+    /// (безмолвная культовая сцена — например, финал без единой реплики, где Whisper
+    /// видит только галлюцинации титров) и известна длительность фильма — заякориваем
+    /// момент по позиции. Моменты без подтверждения любого рода отбрасываются.
+    func validateMoments(_ moments: [CultMoment], in transcript: Transcript, filmDuration: Double? = nil) -> [CultMoment] {
         var validated: [CultMoment] = []
         validated.reserveCapacity(moments.count)
 
@@ -289,13 +303,50 @@ struct TranscriptMomentSearchService: TranscriptMomentSearchingProtocol {
                 bestScore = located.1
             }
 
-            guard let bestRange else { continue }
-            var confirmed = moment
-            confirmed.matchedRange = TimeRange(bestRange)
-            confirmed.matchScore = bestScore
-            validated.append(confirmed)
+            if let bestRange {
+                var confirmed = moment
+                confirmed.matchedRange = TimeRange(bestRange)
+                confirmed.matchScore = bestScore
+                validated.append(confirmed)
+                continue
+            }
+
+            if let anchored = Self.positionAnchoredMoment(moment, filmDuration: filmDuration) {
+                validated.append(anchored)
+            }
         }
         return validated
+    }
+
+    /// Якорь момента по позиции LLM: диапазон [t-45с, t] у вычисленной доли фильма.
+    /// Финальные моменты («финал» или percent ≥ 90) стягиваем к реальному концу
+    /// плёнки: последние кадры, но не самый последний (за ним идут титры фильма)
+    private static func positionAnchoredMoment(_ moment: CultMoment, filmDuration: Double?) -> CultMoment? {
+        guard let filmDuration, filmDuration > 0 else { return nil }
+        let percentFraction = moment.positionPercent.map { min(max($0, 0.0), 100.0) / 100.0 }
+        let hintKey = moment.positionHint?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let hintFraction = hintKey.flatMap { positionHintFractions[$0] }
+        guard let fraction = percentFraction ?? hintFraction else { return nil }
+
+        var anchor = filmDuration * fraction
+        let isTerminal = hintKey == "финал" || (moment.positionPercent ?? 0.0) >= 90.0
+        if isTerminal {
+            anchor = min(max(anchor, filmDuration * 0.90), filmDuration * 0.985)
+        } else {
+            anchor = min(max(anchor, filmDuration * 0.02), filmDuration * 0.98)
+        }
+
+        let rangeStart = max(0.0, anchor - 45.0)
+        let rangeEnd = min(filmDuration, anchor)
+        guard rangeEnd - rangeStart >= 20.0 else { return nil }
+
+        var confirmed = moment
+        confirmed.matchedRange = TimeRange(start: rangeStart, end: rangeEnd)
+        confirmed.matchScore = positionMatchScore
+        confirmed.matchedByPosition = true
+        return confirmed
     }
 
     // MARK: - Private Evaluation & Matching

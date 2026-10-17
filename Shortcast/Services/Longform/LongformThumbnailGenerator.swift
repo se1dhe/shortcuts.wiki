@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import CoreGraphics
+import OSLog
 import UniformTypeIdentifiers
 import Vision
 
@@ -16,6 +17,39 @@ protocol LongformThumbnailGeneratingProtocol: Sendable {
         outputURL: URL,
         excludedTime: Double?
     ) async throws -> (url: URL, frameTime: Double)
+
+    /// Вариант с историей исключений: кадр не должен быть ближе 3 секунд НИ К ОДНОМУ
+    /// из ранее использованных тайм-кодов (многократная перегенерация реально меняет картинку).
+    func generateThumbnail(
+        sourceAsset: AVURLAsset,
+        segments: [TimeSegment],
+        concept: ThematicConcept,
+        movieTitle: String,
+        outputURL: URL,
+        excludedTimes: [Double]
+    ) async throws -> (url: URL, frameTime: Double)
+}
+
+extension LongformThumbnailGeneratingProtocol {
+    /// Дефолтная реализация для новых конформеров: исключаем ближайший из переданных тайм-кодов.
+    /// LongformThumbnailGenerator переопределяет её полноценной фильтрацией по всей истории.
+    func generateThumbnail(
+        sourceAsset: AVURLAsset,
+        segments: [TimeSegment],
+        concept: ThematicConcept,
+        movieTitle: String,
+        outputURL: URL,
+        excludedTimes: [Double]
+    ) async throws -> (url: URL, frameTime: Double) {
+        try await generateThumbnail(
+            sourceAsset: sourceAsset,
+            segments: segments,
+            concept: concept,
+            movieTitle: movieTitle,
+            outputURL: outputURL,
+            excludedTime: excludedTimes.first
+        )
+    }
 }
 
 /// Модель оцененного кандидата кадра для обложки
@@ -44,17 +78,31 @@ private struct DetectedFace: Sendable {
     let print: FaceFeaturePrint?
 }
 
+/// Чистые данные лица кадра для выбора ключевого лица (без Vision-зависимостей — удобно тестировать)
+struct ThumbnailFaceCandidate: Sendable {
+    let box: CGRect
+    /// Дистанция принта лица до принта главного героя; nil — принт не построен/не вычислен
+    let protagonistDistance: Double?
+}
+
+/// Результат выбора ключевого лица кадра: бокс + совпадение с главным героем
+struct ThumbnailSelectedFace: Sendable {
+    let box: CGRect
+    let matchesProtagonist: Bool
+}
+
 /// Сервис умного подбора и скоринга кадров через Apple Vision (SOLID: Single Responsibility)
 final class LongformThumbnailCandidateSelector: Sendable {
 
     /// Подбирает наиболее выразительный кадр фильма (портретный крупный план героя с высоким контрастом).
-    /// - Parameter excludedTime: тайм-код уже использованного кадра — победитель не должен быть ближе 3 секунд к нему.
+    /// - Parameter excludedTimes: история уже использованных тайм-кодов — победитель не должен быть
+    ///   ближе 3 секунд ни к одному из них.
     func selectBestCandidate(
         sourceAsset: AVURLAsset,
         segments: [TimeSegment],
         renderSize: CGSize = CGSize(width: 1920, height: 1080),
         protagonistPrint: FaceFeaturePrint? = nil,
-        excludedTime: Double? = nil
+        excludedTimes: [Double] = []
     ) async throws -> ThumbnailCandidateFrame {
         let candidateTimes = generateCandidateTimestamps(segments: segments, sourceAsset: sourceAsset)
 
@@ -80,25 +128,39 @@ final class LongformThumbnailCandidateSelector: Sendable {
             }
 
             let faces = detectFaces(in: cgImage, needsPrints: protagonistPrint != nil)
-            let bestFaceBox = faces.first?.box
 
-            var protagonistMatched = false
+            // Дистанция КАЖДОГО лица до принта героя (по-лицевой разрез, а не по-кадровый):
+            // именно по нему выбираем лицо, которое попадёт на обложку
+            let faceCandidates = faces.map { face -> ThumbnailFaceCandidate in
+                var distance: Double? = nil
+                if let heroPrint = protagonistPrint,
+                   let facePrint = face.print,
+                   let distanceValue = facePrint.distance(to: heroPrint) {
+                    distance = Double(distanceValue)
+                }
+                return ThumbnailFaceCandidate(box: face.box, protagonistDistance: distance)
+            }
+            let selectedFace = Self.selectFace(faces: faceCandidates, hasProtagonistPrint: protagonistPrint != nil)
+            let bestFaceBox = selectedFace?.box
+            let selectedFaceMatches = selectedFace?.matchesProtagonist ?? false
+
+            // Признак «все лица кадра чужие» считается по ВСЕМ лицам (без изменений)
             var allFacesDistant = false
             if let protagonistPrint {
                 let distances = faces.compactMap { $0.print?.distance(to: protagonistPrint) }
-                protagonistMatched = distances.contains { Double($0) < Double(ProtagonistFaceService.samePersonDistanceThreshold) }
                 allFacesDistant = !distances.isEmpty && distances.allSatisfy {
                     Double($0) > Double(ProtagonistFaceService.samePersonDistanceThreshold) * 1.5
                 }
             }
 
-            let score = scoreCandidate(
+            let score = Self.scoreCandidate(
                 time: timeSec,
                 luminance: luminance,
                 bestFaceBox: bestFaceBox,
                 faceCount: faces.count,
                 candidateTimes: candidateTimes,
-                protagonistMatched: protagonistMatched,
+                hasProtagonistPrint: protagonistPrint != nil,
+                selectedFaceMatches: selectedFaceMatches,
                 allFacesDistant: allFacesDistant
             )
 
@@ -114,8 +176,8 @@ final class LongformThumbnailCandidateSelector: Sendable {
         }
 
         // Сортируем по очкам выразительности и выбираем топ
-        // (с исключением уже использованного тайм-кода при перегенерации)
-        if let best = pickCandidate(from: scoredCandidates, excludedTime: excludedTime) {
+        // (с исключением уже использованных тайм-кодов при перегенерации)
+        if let best = pickCandidate(from: scoredCandidates, excludedTimes: excludedTimes) {
             return best
         }
 
@@ -132,15 +194,22 @@ final class LongformThumbnailCandidateSelector: Sendable {
     }
 
     /// Чистый выбор лучшего кандидата из уже оценённых кадров: топ по score, но не ближе
-    /// 3.0 секунд к исключённому тайм-коду (чтобы перегенерация обложки меняла кадр).
+    /// 3.0 секунд НИ К ОДНОМУ из исключённых тайм-кодов (история перегенераций обложки).
     /// Если все кадры попадают под исключение — фолбэк на топ без фильтра (никогда не фейлит).
-    func pickCandidate(from candidates: [ThumbnailCandidateFrame], excludedTime: Double?) -> ThumbnailCandidateFrame? {
+    func pickCandidate(from candidates: [ThumbnailCandidateFrame], excludedTimes: [Double]) -> ThumbnailCandidateFrame? {
         let sorted = candidates.sorted(by: { $0.score > $1.score })
-        if let excludedTime,
-           let picked = sorted.first(where: { abs($0.time - excludedTime) > 3.0 }) {
+        if !excludedTimes.isEmpty,
+           let picked = sorted.first(where: { candidate in
+               excludedTimes.allSatisfy { abs(candidate.time - $0) > 3.0 }
+           }) {
             return picked
         }
         return sorted.first
+    }
+
+    /// Старая точка входа с одним исключением — делегирует в перегрузку с историей тайм-кодов
+    func pickCandidate(from candidates: [ThumbnailCandidateFrame], excludedTime: Double?) -> ThumbnailCandidateFrame? {
+        pickCandidate(from: candidates, excludedTimes: [excludedTime].compactMap { $0 })
     }
 
     /// Генерирует 12-16 контрольных точек по всему хронометражу фильма
@@ -198,14 +267,60 @@ final class LongformThumbnailCandidateSelector: Sendable {
         }
     }
 
-    /// Оценка кадра для кинематографической обложки YouTube
-    private func scoreCandidate(
+    // MARK: - Константы и чистые функции скоринга (без Vision — покрываются юнит-тестами)
+
+    /// Бонус за совпадение ВЫБРАННОГО лица кадра с главным героем: +1000 — паритет со скорингом
+    /// shorts-обложек (ShortsCoverGenerator.scoreCoverFrame), чтобы кадр с героем всегда
+    /// побеждал любой крупный план второстепенного персонажа (баг «Stelline вместо K»).
+    static let protagonistMatchBonus: Double = 1000.0
+
+    /// Штраф за чужое лицо, когда принт героя построен: −800. Композиционные бонусы кадра
+    /// (до ~1530) больше не позволяют чужому крупному плану обогнать кадр с героем, но при
+    /// полном отсутствии героя в кадрах-кандидатах все оштрафованы одинаково — фолбэк-обложка
+    /// всё равно собирается.
+    static let protagonistMismatchPenalty: Double = -800.0
+
+    /// Дельта протагониста для скоринга:
+    /// - принт героя есть и выбранное лицо совпало → +1000;
+    /// - принт есть, но выбранное лицо — другой человек → −800;
+    /// - принта нет → 0 (точное прежнее поведение: обложка генерируется как раньше).
+    static func protagonistScoreDelta(hasPrint: Bool, selectedFaceMatches: Bool) -> Double {
+        guard hasPrint else { return 0.0 }
+        return selectedFaceMatches ? protagonistMatchBonus : protagonistMismatchPenalty
+    }
+
+    /// Выбор ключевого лица кадра: при совпадении хотя бы одного лица с принтом героя берём
+    /// САМОЕ ПОХОЖЕЕ лицо (минимальная дистанция), иначе — крупнейшее (прежнее поведение).
+    /// Важно: faces должны быть отсортированы по убыванию площади (как возвращает detectFaces).
+    static func selectFace(
+        faces: [ThumbnailFaceCandidate],
+        hasProtagonistPrint: Bool,
+        matchThreshold: Double = Double(ProtagonistFaceService.samePersonDistanceThreshold)
+    ) -> ThumbnailSelectedFace? {
+        guard let largest = faces.first else { return nil }
+        guard hasProtagonistPrint else {
+            return ThumbnailSelectedFace(box: largest.box, matchesProtagonist: false)
+        }
+        let matched = faces.filter { $0.protagonistDistance.map { $0 < matchThreshold } ?? false }
+        if let best = matched.min(by: {
+            ($0.protagonistDistance ?? Double.greatestFiniteMagnitude)
+                < ($1.protagonistDistance ?? Double.greatestFiniteMagnitude)
+        }) {
+            return ThumbnailSelectedFace(box: best.box, matchesProtagonist: true)
+        }
+        return ThumbnailSelectedFace(box: largest.box, matchesProtagonist: false)
+    }
+
+    /// Оценка кадра для кинематографической обложки YouTube.
+    /// Чистая статическая функция (только числа/боксы/флаги) — тестируется напрямую.
+    static func scoreCandidate(
         time: Double,
         luminance: Double,
         bestFaceBox: CGRect?,
         faceCount: Int,
         candidateTimes: [Double],
-        protagonistMatched: Bool = false,
+        hasProtagonistPrint: Bool = false,
+        selectedFaceMatches: Bool = false,
         allFacesDistant: Bool = false
     ) -> Double {
         var score: Double = 0.0
@@ -241,10 +356,10 @@ final class LongformThumbnailCandidateSelector: Sendable {
                 score -= 300.0 // Массовка отвлекает
             }
 
-            // Сопоставление с лицом главного героя фильма (on-device кластеризация Vision)
-            if protagonistMatched {
-                score += 300.0
-            } else if allFacesDistant && area >= 0.035 {
+            // Сопоставление ВЫБРАННОГО лица с главным героем: +1000 за героя, −800 за чужое
+            // лицо (паритет со shorts). Без принта героя дельта = 0 — прежнее поведение.
+            score += protagonistScoreDelta(hasPrint: hasProtagonistPrint, selectedFaceMatches: selectedFaceMatches)
+            if !selectedFaceMatches, allFacesDistant, area >= 0.035 {
                 score -= 100.0 // Крупный план второстепенного персонажа — не подходит для обложки
             }
         } else {
@@ -741,6 +856,8 @@ final class LongformThumbnailExporter: Sendable {
 /// Главный генератор кинематографических обложек YouTube 1080p (SOLID: Facade & DIP)
 final class LongformThumbnailGenerator: LongformThumbnailGeneratingProtocol, Sendable {
 
+    private static let logger = Logger(subsystem: "app.shortcast", category: "Thumbnail")
+
     private let candidateSelector: LongformThumbnailCandidateSelector
     private let composer: LongformThumbnailComposer
     private let exporter: LongformThumbnailExporter
@@ -758,6 +875,7 @@ final class LongformThumbnailGenerator: LongformThumbnailGeneratingProtocol, Sen
         self.protagonistService = protagonistService
     }
 
+    /// Старая точка входа с одним исключением — делегирует в перегрузку с историей тайм-кодов
     func generateThumbnail(
         sourceAsset: AVURLAsset,
         segments: [TimeSegment],
@@ -766,19 +884,43 @@ final class LongformThumbnailGenerator: LongformThumbnailGeneratingProtocol, Sen
         outputURL: URL,
         excludedTime: Double? = nil
     ) async throws -> (url: URL, frameTime: Double) {
+        try await generateThumbnail(
+            sourceAsset: sourceAsset,
+            segments: segments,
+            concept: concept,
+            movieTitle: movieTitle,
+            outputURL: outputURL,
+            excludedTimes: [excludedTime].compactMap { $0 }
+        )
+    }
+
+    /// Новая точка входа: кадр не должен быть ближе 3.0 с НИ К ОДНОМУ из использованных тайм-кодов
+    func generateThumbnail(
+        sourceAsset: AVURLAsset,
+        segments: [TimeSegment],
+        concept: ThematicConcept,
+        movieTitle: String,
+        outputURL: URL,
+        excludedTimes: [Double]
+    ) async throws -> (url: URL, frameTime: Double) {
         let renderSize = CGSize(width: 1920, height: 1080)
 
         // 0. Ленивый (кэшированный) принт лица главного героя; nil → поведение как раньше
         let protagonistPrint = await protagonistService.protagonistFeaturePrint(for: sourceAsset.url)
+        if protagonistPrint != nil {
+            Self.logger.debug("Принт лица главного героя построен — кадр выбирается по совпадению с героем")
+        } else {
+            Self.logger.debug("Принт главного героя не построен — скоринг без протагониста (прежнее поведение)")
+        }
 
         // 1. Умный поиск лучшего драматического кадра через Vision и скоринг
-        // (excludedTime исключает кадр прошлой обложки — перегенерация реально меняет картинку)
+        // (excludedTimes исключает кадры прошлых обложек — перегенерация реально меняет картинку)
         let bestCandidate = try await candidateSelector.selectBestCandidate(
             sourceAsset: sourceAsset,
             segments: segments,
             renderSize: renderSize,
             protagonistPrint: protagonistPrint,
-            excludedTime: excludedTime
+            excludedTimes: excludedTimes
         )
 
         // 2. Кинематографическая компоновка кадра, градиентов и монументальной типографики

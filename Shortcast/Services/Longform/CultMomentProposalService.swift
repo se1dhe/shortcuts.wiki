@@ -1,11 +1,14 @@
 import Foundation
 import MLXLMCommon
+import OSLog
 
 /// Предлагает 3-7 культовых/узнаваемых моментов фильма локальной LLM (Director) строго под
 /// утверждённую тему эссе. Промпт и парсинг живут здесь, сам вызов модели зеркалит
 /// MomentFinderService.analyzeActDescriptors. При любом сбое возвращает [] — незаметная
 /// деградация без LLM. Никаких захардкоженных названий фильмов.
 struct CultMomentProposalService: Sendable {
+
+    private static let logger = Logger(subsystem: "app.shortcast", category: "CultMoments")
 
     private static let requestTimeoutSeconds: TimeInterval = 60
     private static let maxContextChars = 6_000
@@ -30,6 +33,12 @@ struct CultMomentProposalService: Sendable {
         - quoteFragments: 2-4 варианта одной и той же ключевой фразы по 2-6 слов, как она могла прозвучать \
         в русском дубляже фильма. Варианты нужны из-за ошибок автоматического распознавания речи: \
         дай близкие написания (с опечатками распознавания, другим порядком слов, частичными совпадениями).
+        - position: одно слово из «начало», «первая треть», «середина», «финал» — где в фильме находится момент.
+        - positionPercent: целое число 0-100 — твоя лучшая оценка позиции момента в фильме \
+        (0 = самый первый кадр, 100 = самый конец; приблизительно, это нормально).
+        - ВАЖНО: некоторые культовые моменты почти не содержат слов (например, безмолвный финал). \
+        Для них НЕ выдумывай цитаты: выведи "quoteFragments": [] и укажи позицию; \
+        rationale опиши визуально (что происходит в кадре).
         - rationale: почему этот момент культовый или виральный (1-2 предложения).
         - thesisRelevance: как именно момент усиливает тему эссе (1-2 предложения).
 
@@ -39,7 +48,16 @@ struct CultMomentProposalService: Sendable {
           {
             "quoteFragments": ["вариант фразы 1", "вариант фразы 2"],
             "rationale": "почему момент культовый/виральный",
-            "thesisRelevance": "как усиливает тему эссе"
+            "thesisRelevance": "как усиливает тему эссе",
+            "position": "середина",
+            "positionPercent": 50
+          },
+          {
+            "quoteFragments": [],
+            "rationale": "визуальное описание безмолвной культовой сцены",
+            "thesisRelevance": "как усиливает тему эссе",
+            "position": "финал",
+            "positionPercent": 96
           }
         ]
         """
@@ -118,7 +136,7 @@ struct CultMomentProposalService: Sendable {
         }
         let cappedSample = sampleForPrompt(transcriptSample)
         promptParts.append("Срез ключевых диалогов фильма (распознан автоматически, возможны ошибки):\n\"\"\"\n\(cappedSample)\n\"\"\"")
-        promptParts.append("Предложи от 3 до 7 культовых/узнаваемых моментов фильма, которые усиливают выбранную тему. Верни СТРОГО валидный JSON-массив:")
+        promptParts.append("Предложи от 3 до 7 культовых/узнаваемых моментов фильма, которые усиливают выбранную тему. Для каждого момента верни quoteFragments (пустой массив для безмолвных сцен), rationale, thesisRelevance, position и positionPercent. Верни СТРОГО валидный JSON-массив:")
         let userPrompt = promptParts.joined(separator: "\n\n")
 
         // Модель периодически возвращает битый JSON или прозу — повторяем до 2 раз с уточнением
@@ -141,10 +159,10 @@ struct CultMomentProposalService: Sendable {
                     raw += token
                 }
             } catch {
-                Self.log("proposeMoments FAILED: \(type(of: error)) — \(error.localizedDescription)")
+                Self.logger.warning("proposeMoments FAILED: \(String(describing: type(of: error)), privacy: .public) — \(error.localizedDescription, privacy: .public)")
                 return []
             }
-            Self.log("proposeMoments output (attempt \(attempt), \(raw.count) chars)")
+            Self.logger.notice("proposeMoments output (attempt \(attempt), \(raw.count) chars)")
 
             moments = Self.parseMoments(from: raw)
             if !moments.isEmpty { break }
@@ -168,6 +186,25 @@ struct CultMomentProposalService: Sendable {
             let quoteFragments: [String]?
             let rationale: String?
             let thesisRelevance: String?
+            let position: String?
+            let positionPercent: Double?
+
+            // У локального типа компилятор не синтезирует CodingKeys под кастомный init
+            enum CodingKeys: String, CodingKey {
+                case quoteFragments, rationale, thesisRelevance, position, positionPercent
+            }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                quoteFragments = try container.decodeIfPresent([String].self, forKey: .quoteFragments)
+                rationale = try container.decodeIfPresent(String.self, forKey: .rationale)
+                thesisRelevance = try container.decodeIfPresent(String.self, forKey: .thesisRelevance)
+                position = try container.decodeIfPresent(String.self, forKey: .position)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                // LLM может выдать 96, "96" или "96%" — парсим снисходительно, мусор → nil
+                let rawPercent = try? container.decodeIfPresent(LenientNumber.self, forKey: .positionPercent)
+                positionPercent = CultMomentProposalService.clampedPositionPercent(rawPercent?.value)
+            }
         }
         struct RawMomentsResponse: Decodable {
             let moments: [RawMoment]?
@@ -191,11 +228,16 @@ struct CultMomentProposalService: Sendable {
             let fragments = (item.quoteFragments ?? [])
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
-            guard !fragments.isEmpty else { return nil }
+            let hint = (item.position?.isEmpty == false) ? item.position : nil
+            // Безмолвные моменты (пустые quoteFragments) оставляем при наличии позиции:
+            // их подтвердит якорь по позиции в TranscriptMomentSearchService.validateMoments
+            guard !fragments.isEmpty || hint != nil || item.positionPercent != nil else { return nil }
             return CultMoment(
                 quoteFragments: fragments,
                 rationale: item.rationale?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-                thesisRelevance: item.thesisRelevance?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                thesisRelevance: item.thesisRelevance?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                positionHint: hint,
+                positionPercent: item.positionPercent
             )
         }
         guard !parsed.isEmpty else { return [] }
@@ -204,6 +246,35 @@ struct CultMomentProposalService: Sendable {
 
     // MARK: - Helpers
 
+    /// Снисходительный разбор числа из ответа LLM: Double, Int или строка ("96", "96%",
+    /// "96,5"); любой мусор отбрасывается исключением → позиция станет nil
+    private struct LenientNumber: Decodable {
+        let value: Double
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let double = try? container.decode(Double.self) { value = double; return }
+            if let int = try? container.decode(Int.self) { value = Double(int); return }
+            if let string = try? container.decode(String.self) {
+                let cleaned = string
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "%", with: "")
+                    .replacingOccurrences(of: ",", with: ".")
+                if let double = Double(cleaned) { value = double; return }
+            }
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath,
+                debugDescription: "Неразборчивое число positionPercent"
+            ))
+        }
+    }
+
+    /// Зажимает позицию 0-100; nil и нечисловые значения проходят как nil
+    private static func clampedPositionPercent(_ raw: Double?) -> Double? {
+        guard let raw, raw.isFinite else { return nil }
+        return min(max(raw, 0.0), 100.0)
+    }
+
     private func sampleForPrompt(_ sample: String) -> String {
         guard sample.count > Self.maxContextChars else { return sample }
         let lines = sample.components(separatedBy: "\n")
@@ -211,9 +282,5 @@ struct CultMomentProposalService: Sendable {
         let step = max(1, lines.count / targetLines)
         let sampled = stride(from: 0, to: lines.count, by: step).map { lines[$0] }
         return String(sampled.joined(separator: "\n").prefix(Self.maxContextChars))
-    }
-
-    private static func log(_ message: String) {
-        FileHandle.standardError.write(Data("[shortcast/cult-moments] \(message)\n".utf8))
     }
 }

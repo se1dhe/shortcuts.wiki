@@ -1,5 +1,6 @@
 import Foundation
 import MLXLMCommon
+import OSLog
 
 private typealias CorrectionResult = (transcript: Transcript, applied: [(original: String, corrected: String)])
 
@@ -248,7 +249,9 @@ actor TranscriptCorrectionService {
         return apply(corrections, to: transcript)
     }
 
+    private static let logger = Logger(subsystem: "app.shortcast", category: "Correction")
+
     nonisolated static func log(_ message: String) {
-        FileHandle.standardError.write(Data("[shortcast/correction] \(message)\n".utf8))
+        Self.logger.notice("\(message, privacy: .public)")
     }
 }

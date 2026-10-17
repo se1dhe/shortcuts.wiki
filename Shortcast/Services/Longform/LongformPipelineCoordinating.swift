@@ -9,6 +9,10 @@ struct LongformBuildResult: Sendable, Codable {
     let thumbnailURL: URL?
     /// Тайм-код кадра, из которого собрана обложка (для перегенерации с исключением этого кадра)
     let thumbnailFrameTime: Double?
+    /// История тайм-кодов уже использованных кадров обложки: каждая перегенерация
+    /// исключает их все, поэтому картинка реально меняется раз за разом.
+    /// Пустой массив у результатов, сохранённых до появления поля (legacy JSON).
+    var usedThumbnailTimes: [Double] = []
 
     init(
         outputURL: URL,
@@ -16,7 +20,8 @@ struct LongformBuildResult: Sendable, Codable {
         metadata: LongformYouTubeMetadata,
         duration: Double,
         thumbnailURL: URL? = nil,
-        thumbnailFrameTime: Double? = nil
+        thumbnailFrameTime: Double? = nil,
+        usedThumbnailTimes: [Double] = []
     ) {
         self.outputURL = outputURL
         self.arc = arc
@@ -24,6 +29,33 @@ struct LongformBuildResult: Sendable, Codable {
         self.duration = duration
         self.thumbnailURL = thumbnailURL
         self.thumbnailFrameTime = thumbnailFrameTime
+        self.usedThumbnailTimes = usedThumbnailTimes
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case outputURL, arc, metadata, duration, thumbnailURL, thumbnailFrameTime, usedThumbnailTimes
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        outputURL = try container.decode(URL.self, forKey: .outputURL)
+        arc = try container.decode(LongformNarrativeArc.self, forKey: .arc)
+        metadata = try container.decode(LongformYouTubeMetadata.self, forKey: .metadata)
+        duration = try container.decode(Double.self, forKey: .duration)
+        thumbnailURL = try container.decodeIfPresent(URL.self, forKey: .thumbnailURL)
+        thumbnailFrameTime = try container.decodeIfPresent(Double.self, forKey: .thumbnailFrameTime)
+        usedThumbnailTimes = try container.decodeIfPresent([Double].self, forKey: .usedThumbnailTimes) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(outputURL, forKey: .outputURL)
+        try container.encode(arc, forKey: .arc)
+        try container.encode(metadata, forKey: .metadata)
+        try container.encode(duration, forKey: .duration)
+        try container.encodeIfPresent(thumbnailURL, forKey: .thumbnailURL)
+        try container.encodeIfPresent(thumbnailFrameTime, forKey: .thumbnailFrameTime)
+        try container.encode(usedThumbnailTimes, forKey: .usedThumbnailTimes)
     }
 }
 

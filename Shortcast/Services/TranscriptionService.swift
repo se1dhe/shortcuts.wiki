@@ -1,6 +1,7 @@
 import Foundation
 import NaturalLanguage
 import Observation
+import OSLog
 @preconcurrency import WhisperKit
 
 // WordTimestamp is defined in Shortcast/Models/WordTimestamp.swift
@@ -66,6 +67,11 @@ struct Transcript: Codable, Sendable, Equatable {
         return String(format: "%d:%02d", t / 60, t % 60)
     }
 }
+
+/// os_log-канал транскрибации. Файловая константа: Sendable `let` вне изоляций —
+/// static let внутри @MainActor-класса был бы MainActor-изолирован и недоступен
+/// из nonisolated log-хелпера (Swift 6 strict concurrency)
+private let transcriptionLogger = Logger(subsystem: "app.shortcast", category: "Transcription")
 
 /// Produces a `Transcript` for a long video. Prefers an existing `.srt`/`.vtt`
 /// sidecar (instant, no download); falls back to on-device WhisperKit only when
@@ -263,7 +269,7 @@ final class TranscriptionService {
     }
 
     nonisolated static func log(_ message: String) {
-        FileHandle.standardError.write(Data("[shortcast/transcribe] \(message)\n".utf8))
+        transcriptionLogger.notice("\(message, privacy: .public)")
     }
 
     /// Maps a user language hint to a Whisper 2-letter code, or nil to auto-detect.

@@ -97,6 +97,21 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         usedRanges.append(contentsOf: act3Segs)
         lastActEnd = act3Segs.map(\.end).max() ?? lastActEnd
 
+        // Безмолвные культовые финалы (якорь по позиции): клипы 20-50с прикрепляются
+        // в самый хвост акта 4 напрямую, минуя отбор по диалоговой плотности — там нет
+        // диалогов для скоринга. Бюджет акта уменьшаем ЗАРАНЕЕ, чтобы суммарный
+        // хронометраж не перелетал целевой.
+        let terminalCandidates: [(range: TimeSegment, clip: TimeSegment)] = cultMoments
+            .filter { $0.matchedByPosition }
+            .compactMap { moment -> (range: TimeSegment, clip: TimeSegment)? in
+                guard let matched = moment.matchedRange else { return nil }
+                guard let clip = Self.terminalClip(for: matched) else { return nil }
+                return (range: TimeSegment(start: matched.start, end: matched.end), clip: clip)
+            }
+            .sorted { $0.clip.start < $1.clip.start }
+        let terminalClipTotal = terminalCandidates.reduce(0.0) { $0 + $1.clip.duration }
+        let act4Budget = max(30.0, durAct4 - terminalClipTotal)
+
         let act4Min = max(lastActEnd + 2.0, isFullMovie ? (totalMovieDuration * 0.70) : (totalMovieDuration * 0.75))
         let act4Max = max(act4Min + durAct4 * 1.5, totalMovieDuration + 10.0)
         let act4Window: ClosedRange<Double> = act4Min ... act4Max
@@ -105,13 +120,25 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             in: act4Window,
             minStartTime: lastActEnd + 1.0,
             usedRanges: usedRanges,
-            targetDuration: durAct4,
+            targetDuration: act4Budget,
             concept: concept,
             actType: .catharsis,
             chainCeiling: chainCeiling,
             cultMoments: cultMoments
         )
         usedRanges.append(contentsOf: act4Segs)
+
+        // Терминальные безмолвные клипы: сцены акта 4 уже отобраны — прикрепляем
+        // свободные (без пересечений с usedRanges по конвенции буфера 25с) клипы
+        // в хронологическом порядке хвостом акта. Прямой append, минуя
+        // selectCohesiveSegments: безмолвный финал не проходит гейт завершённой
+        // мысли по последнему сегменту окна (текста там просто нет).
+        var act4Segments = act4Segs
+        for candidate in terminalCandidates {
+            guard !overlapsAny(range: candidate.range, in: usedRanges) else { continue }
+            act4Segments.append(candidate.clip)
+            usedRanges.append(candidate.clip)
+        }
 
         let descriptors = resolvedActDescriptors(llmActs: llmActs, concept: concept, movieTitle: movieTitle)
 
@@ -138,7 +165,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                 type: .catharsis,
                 title: descriptors[3].title,
                 dramaticBeat: descriptors[3].beat,
-                segments: act4Segs
+                segments: act4Segments
             )
         ]
 
@@ -173,8 +200,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         cultMoments: [CultMoment] = []
     ) -> [TimeSegment] {
         // Калибровка против существующего множителя ×50 тематических очков:
-        // полное перекрытие окна подтверждённым моментом ≈ 0.8 очка тематического слова
-        let cultMomentBoost: Double = 40.0
+        // полное перекрытие окна подтверждённым моментом ≈ 1.2 тематического слова
+        let cultMomentBoost: Double = 60.0
         // Стебли цитат подтверждённых моментов идут в тематический пул с весом ×1.5 (2 × 1.5 = 3 очка за слово)
         let cultQuoteMatchPoints = 3
 
@@ -540,6 +567,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                     moments: cultMoments,
                     used: extendedUsed,
                     minDuration: minChainSceneDuration,
+                    remainingBudget: remainingBudget,
                     maxDuration: remainingBudget * 2.2
                 ) {
                     if isAct4 {
@@ -615,23 +643,42 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
     }
 
     /// Собирает сцену из реплик, пересекающих подтверждённый культовый момент,
-    /// если она свободна (overlapsAny с буфером) и укладывается в лимиты цепочки
+    /// если она свободна (overlapsAny с буфером) и укладывается в лимиты цепочки.
+    /// Культовым сценам ослабляем порог длительности (≥ max(8с, minDuration/2)):
+    /// даже короткая культовая реплика ценнее длинной бытовой сцены. Сцену длиннее
+    /// остатка бюджета акта подрезаем по концу, если после подрезки остаётся ≥12с
     private func nextCultScene(
         among candidates: [TranscriptSegment],
         moments: [CultMoment],
         used: [TimeSegment],
         minDuration: Double,
+        remainingBudget: Double,
         maxDuration: Double
     ) -> TimeSegment? {
+        let cultMinDuration = max(8.0, minDuration / 2.0)
         for moment in moments {
             guard let matched = moment.matchedRange else { continue }
             let touching = candidates.filter { $0.end > matched.start && $0.start < matched.end }
             guard let first = touching.first, let last = touching.last else { continue }
-            let scene = TimeSegment(start: first.start, end: min(last.end, first.start + maxDuration))
-            guard scene.duration >= minDuration, !overlapsAny(range: scene, in: used) else { continue }
+            var scene = TimeSegment(start: first.start, end: min(last.end, first.start + maxDuration))
+            if scene.duration > remainingBudget {
+                let trimmed = TimeSegment(start: scene.start, end: scene.start + remainingBudget)
+                guard trimmed.duration >= 12.0 else { continue }
+                scene = trimmed
+            }
+            guard scene.duration >= cultMinDuration, !overlapsAny(range: scene, in: used) else { continue }
             return scene
         }
         return nil
+    }
+
+    /// Безмолвный культовый финал как терминальный клип: последние ≤50с диапазона
+    /// (конец диапазона сохраняем — держим момент до конца сцены), но не короче 20с
+    private static func terminalClip(for range: TimeRange) -> TimeSegment? {
+        let duration = range.end - range.start
+        guard duration >= 20.0 else { return nil }
+        let clipLength = min(duration, 50.0)
+        return TimeSegment(start: range.end - clipLength, end: range.end)
     }
 
     private func extractThematicKeywords(for concept: ThematicConcept) -> [String] {

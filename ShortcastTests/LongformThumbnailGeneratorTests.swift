@@ -178,4 +178,29 @@ struct LongformThumbnailGeneratorTests {
         #expect(picked?.time == 10.0)
         #expect(picked?.score == 900.0)
     }
+
+    @Test("pickCandidate skips every excluded time in the history (radius 3.0s each)")
+    func testPickCandidateSkipsAllExcludedTimes() {
+        let selector = LongformThumbnailCandidateSelector()
+        let candidates = [
+            makeCandidate(time: 100.0, score: 900.0),  // Топ по score, но в радиусе 3 с от 100.0
+            makeCandidate(time: 401.5, score: 850.0),  // В радиусе 3 с от 400.0
+            makeCandidate(time: 250.0, score: 800.0),  // Первый кадр вне всех радиусов — его и берём
+            makeCandidate(time: 500.0, score: 700.0)
+        ]
+
+        let picked = selector.pickCandidate(from: candidates, excludedTimes: [100.0, 400.0])
+        #expect(picked?.time == 250.0)
+
+        // Пустая история исключений — топ без фильтра (прежнее поведение)
+        let noHistory = selector.pickCandidate(from: candidates, excludedTimes: [])
+        #expect(noHistory?.time == 100.0)
+
+        // Все кадры под исключением → фолбэк на топ без фильтра (никогда не фейлит)
+        let allExcluded = selector.pickCandidate(
+            from: candidates,
+            excludedTimes: [100.0, 401.5, 250.0, 500.0]
+        )
+        #expect(allExcluded?.time == 100.0)
+    }
 }

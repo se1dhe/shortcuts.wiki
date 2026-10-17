@@ -6,7 +6,13 @@ import MLXLMCommon
 import MLXHuggingFace
 import MLXVLM
 import Observation
+import OSLog
 import Tokenizers
+
+/// os_log-канал Director-модели. Файловая константа: Sendable `let` вне изоляций —
+/// static let внутри @MainActor-класса был бы MainActor-изолирован и недоступен
+/// из nonisolated log-хелпера (Swift 6 strict concurrency).
+private let directorLogger = Logger(subsystem: "app.shortcast", category: "Director")
 
 /// The "Director": owns the Qwen 3.5 9B text model and turns a full transcript
 /// into a ranked list of viral clip candidates in one pass.
@@ -238,7 +244,7 @@ final class MomentFinderService {
     }
 
     nonisolated static func log(_ message: String) {
-        FileHandle.standardError.write(Data("[shortcast/director] \(message)\n".utf8))
+        directorLogger.notice("\(message, privacy: .public)")
     }
 
     /// Captions one clip from its transcript slice (the text-only Copywriter

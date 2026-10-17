@@ -98,6 +98,98 @@ struct LongformCultMomentsTests {
         #expect(validated[0].matchScore >= TranscriptMomentSearchService.momentMatchThreshold)
     }
 
+    // MARK: - validateMoments: якорь по позиции (безмолвные моменты)
+
+    @Test("validateMoments anchors wordless moment by position near the film's end")
+    func testValidateMomentsPositionAnchorFinale() {
+        let service = TranscriptMomentSearchService()
+        // Безмолвный финал: пустые цитаты + слово-позиция (с пробелами и заглавной —
+        // проверяем trim и регистронезависимость хинт-карты)
+        let wordless = CultMoment(
+            quoteFragments: [],
+            rationale: "Безмолвный финал: герой умирает на ступенях в снегу",
+            thesisRelevance: "Визуальный катарсис темы",
+            positionHint: "  Финал  "
+        )
+        let junkQuoted = CultMoment(
+            quoteFragments: ["этой фразы нет в транскрипте"],
+            rationale: "Ещё один безмолвный момент с мусорной цитатой",
+            thesisRelevance: "Тема",
+            positionHint: "финал"
+        )
+
+        let validated = service.validateMoments([wordless, junkQuoted], in: makeQuoteTranscript(), filmDuration: 9828.0)
+        #expect(validated.count == 2)
+
+        // Математика якоря: t = 9828 × 0.96 = 9434.88 → диапазон [9389.88, 9434.88]
+        let t = 9828.0 * 0.96
+        for moment in validated {
+            #expect(moment.matchedByPosition == true)
+            #expect(moment.matchScore == 50.0)
+            #expect(abs(moment.matchedRange!.start - (t - 45.0)) < 0.01)
+            #expect(abs(moment.matchedRange!.end - t) < 0.01)
+            #expect(moment.matchedRange!.end - moment.matchedRange!.start >= 20.0)
+        }
+
+        // Без длительности фильма якорь невозможен — момент отбрасывается
+        #expect(service.validateMoments([wordless], in: makeQuoteTranscript()).isEmpty)
+    }
+
+    @Test("validateMoments anchors by positionPercent and clamps terminal percents to 0.985")
+    func testValidateMomentsPositionPercent() {
+        let service = TranscriptMomentSearchService()
+        let midFilm = CultMoment(
+            quoteFragments: ["несуществующая абракадабра"],
+            rationale: "Сцена из середины",
+            thesisRelevance: "Тема",
+            positionPercent: 50.0
+        )
+        let mid = service.validateMoments([midFilm], in: makeQuoteTranscript(), filmDuration: 1000.0)
+        #expect(mid.count == 1)
+        #expect(mid[0].matchedByPosition == true)
+        #expect(abs(mid[0].matchedRange!.start - 455.0) < 0.01)
+        #expect(abs(mid[0].matchedRange!.end - 500.0) < 0.01)
+
+        // percent = 100 — финальный якорь стягивается к 98.5% плёнки (титры за кадром)
+        let overflowing = CultMoment(
+            quoteFragments: ["несуществующая абракадабра"],
+            rationale: "Самый последний кадр",
+            thesisRelevance: "Тема",
+            positionPercent: 100.0
+        )
+        let clamped = service.validateMoments([overflowing], in: makeQuoteTranscript(), filmDuration: 1000.0)
+        #expect(clamped.count == 1)
+        #expect(abs(clamped[0].matchedRange!.end - 985.0) < 0.01)
+    }
+
+    @Test("validateMoments drops moment with junk quotes and no position data")
+    func testValidateMomentsDropsJunkWithoutPosition() {
+        let service = TranscriptMomentSearchService()
+        let junk = CultMoment(
+            quoteFragments: ["квакозябра мумбо юмбо"],
+            rationale: "Несуществующая реплика",
+            thesisRelevance: "Нет"
+        )
+        // Длительность фильма известна, но позиции нет — подтверждать нечем
+        #expect(service.validateMoments([junk], in: makeQuoteTranscript(), filmDuration: 9828.0).isEmpty)
+    }
+
+    // MARK: - CultMoment legacy Codable
+
+    @Test("CultMoment decodes legacy JSON without position fields")
+    func testCultMomentLegacyDecode() throws {
+        let legacy = """
+        {"quoteFragments":["я видел корабли"],"rationale":"Реплика","thesisRelevance":"Тема","matchedRange":{"start":10.0,"end":14.0},"matchScore":87.0}
+        """
+        let moment = try JSONDecoder().decode(CultMoment.self, from: Data(legacy.utf8))
+        #expect(moment.positionHint == nil)
+        #expect(moment.positionPercent == nil)
+        #expect(moment.matchedByPosition == false)
+        #expect(moment.matchScore == 87.0)
+        let roundtripped = try JSONDecoder().decode(CultMoment.self, from: JSONEncoder().encode(moment))
+        #expect(roundtripped == moment)
+    }
+
     // MARK: - Director A/B
 
     private func makeDirectorTranscript() -> Transcript {
@@ -166,6 +258,69 @@ struct LongformCultMomentsTests {
         )
         #expect(withoutMoments.cultMoments.isEmpty)
         #expect(!overlaps(withoutMoments.acts[1].segments, range: 304.0 ... 314.0))
+    }
+
+    // MARK: - Director: безмолвный терминальный клип
+
+    private func makeWordlessEndingTranscript() -> Transcript {
+        // Фильм ~2000с с безмолвным финалом: после 1875с реплик нет (Whisper там видит
+        // только галлюцинации титров — санитайзер их выбрасывает). Культовый момент
+        // подтверждён якорем по позиции и живёт за пределами транскрипта.
+        Transcript(
+            segments: [
+                TranscriptSegment(start: 60.0, end: 85.0, text: "Я долго думал о жизни и о своём решении в этот трудный час.", words: []),
+                TranscriptSegment(start: 85.5, end: 125.0, text: "Каждый день я возвращался к этой мысли снова и снова, пока не понял её до конца.", words: []),
+                TranscriptSegment(start: 400.0, end: 430.0, text: "Мы сидели за столом и говорили о пустяках весь долгий вечер.", words: []),
+                TranscriptSegment(start: 430.5, end: 455.0, text: "Разговор был совершенно ни о чём.", words: []),
+                TranscriptSegment(start: 900.0, end: 925.0, text: "Это была моя ошибка, и я это признаю перед всеми.", words: []),
+                TranscriptSegment(start: 925.5, end: 950.0, text: "Дальше мы просто молча смотрели друг на друга.", words: []),
+                TranscriptSegment(start: 1400.0, end: 1420.0, text: "Тишина! Весь зал замер в ожидании.", words: []),
+                TranscriptSegment(start: 1420.5, end: 1445.0, text: "В этой тишине никто не дышал.", words: []),
+                TranscriptSegment(start: 1855.0, end: 1875.0, text: "Последние слова перед долгим молчанием.", words: [])
+            ],
+            language: "ru"
+        )
+    }
+
+    @Test("buildArc appends position-anchored wordless moment as act 4's final clip")
+    func testBuildArcWordlessTerminalClip() async throws {
+        let director = LongformNarrativeDirector()
+        let transcript = makeWordlessEndingTranscript()
+        let concept = makeDirectorConcept()
+        // Момент подтверждён якорем по позиции (финал ~97%): в транскрипте его нет
+        let wordless = CultMoment(
+            quoteFragments: [],
+            rationale: "Безмолвный финал: герой умирает на ступенях в снегу",
+            thesisRelevance: "Визуальный катарсис темы",
+            matchedRange: TimeRange(start: 1905.0, end: 1950.0),
+            matchScore: 50.0,
+            positionHint: "финал",
+            positionPercent: 97.0,
+            matchedByPosition: true
+        )
+
+        let arc = try await director.buildArc(
+            from: transcript,
+            concept: concept,
+            movieTitle: "Несуществующий Фильм",
+            targetDuration: 480.0,
+            cultMoments: [wordless]
+        )
+
+        // Терминальный клип — самый последний сегмент акта 4 (и всей арки):
+        // последние ≤50с диапазона с сохранением конца (диапазон 45с → целиком)
+        let terminal = try #require(arc.acts[3].segments.last)
+        #expect(terminal == arc.segments.last)
+        #expect(abs(terminal.start - 1905.0) < 0.01)
+        #expect(abs(terminal.end - 1950.0) < 0.01)
+        #expect(terminal.duration >= 20.0 && terminal.duration <= 50.0)
+
+        // Клип не пересекается ни с одной другой сценой арки
+        let others = arc.segments.filter { $0 != terminal }
+        #expect(!others.isEmpty)
+        #expect(others.allSatisfy { scene in
+            max(scene.start, terminal.start) >= min(scene.end, terminal.end)
+        })
     }
 
     // MARK: - Legacy FilmProject JSON

@@ -1,9 +1,12 @@
 import Foundation
+import OSLog
 
 /// Собирает интернет-досье фильма (Википедия + ключевые слова TMDB) для кино-эссе Shortcast Cinema.
 /// Офлайн-деградируемый: любой сбой отдельного источника просто опустошает его часть;
 /// досье не собирается только если пусто всё.
 actor FilmKnowledgeService {
+
+    private static let logger = Logger(subsystem: "app.shortcast", category: "FilmKnowledge")
 
     private static let maxExtractChars = 12_000
     private static let wikiHosts = ["ru.wikipedia.org", "en.wikipedia.org"]
@@ -26,13 +29,18 @@ actor FilmKnowledgeService {
         tmdbId: Int? = nil,
         tmdbAPIKey: String? = nil
     ) async -> FilmDossier? {
+        Self.logger.info("Запрос интернет-досье фильма «\(title, privacy: .public)»")
         async let wikiExtract = fetchWikiExtract(title: title, originalTitle: originalTitle, year: year)
         async let keywords = fetchTMDBKeywords(tmdbId: tmdbId, apiKey: tmdbAPIKey)
 
         let extract = await wikiExtract
         let words = await keywords
 
-        guard !extract.isEmpty || !words.isEmpty else { return nil }
+        guard !extract.isEmpty || !words.isEmpty else {
+            Self.logger.info("Досье фильма «\(title, privacy: .public)» не собрано — нет источников (офлайн/сбой)")
+            return nil
+        }
+        Self.logger.info("Досье фильма «\(title, privacy: .public)» собрано: \(extract.count, privacy: .public) символов Википедии, \(words.count, privacy: .public) ключевых слов TMDB")
         return FilmDossier(
             sourceTitle: title,
             wikiExtract: extract,

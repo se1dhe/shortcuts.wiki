@@ -1,8 +1,14 @@
 import Foundation
 import Observation
+import OSLog
 import SwiftUI
 import AVFoundation
 import MLXLMCommon
+
+/// os_log-канал пайплайна. Файловая константа: Sendable `let` вне изоляций —
+/// static let внутри @MainActor-класса был бы MainActor-изолирован и недоступен
+/// из nonisolated log-хелпера (Swift 6 strict concurrency).
+private let pipelineLogger = Logger(subsystem: "app.shortcast", category: "Pipeline")
 
 /// Drives the main window's state machine. Two flows share it:
 ///  - short video → one set of editable variants → publish (the original path).
@@ -122,6 +128,11 @@ final class WorkspaceModel {
 
     /// Owns transcription (sidecar `.srt`/`.vtt` or on-device WhisperKit).
     let transcription = TranscriptionService()
+
+    /// Общий сервис протагониста: кэш принта лица главного героя переиспользуется
+    /// между сборкой эссе (координатор) и перегенерациями обложки — принт строится
+    /// по фильм-файлу один раз, а не заново на каждый вызов.
+    let protagonistFaceService = ProtagonistFaceService()
 
     /// Accurate pipeline progress and dynamic ETA tracker.
     let progressTracker = PipelineProgressTracker()
@@ -438,18 +449,22 @@ final class WorkspaceModel {
     }
 
     /// Одна LLM-правка транскрипта для всех пайплайнов: подозрительные сегменты Whisper →
-    /// Director-модель → исправленный текст. Пары правок копятся в глоссарии проекта,
-    /// сайдкар SRT перезаписывается, проект сохраняется. Без модели или при любом сбое
-    /// возвращает исходный транскрипт — тихая деградация, как будто коррекции не было.
+    /// Director-модель → исправленный текст. Перед правкой транскрипт проходит санитайзер
+    /// (чужеродный алфавит, титры-водяные знаки, неверная метка языка). Пары правок копятся
+    /// в глоссарии проекта, сайдкар SRT перезаписывается, проект сохраняется. Без модели или
+    /// при любом сбое возвращает санитизированный транскрипт — тихая деградация.
     private func correctedTranscriptIfPossible(
         _ transcript: Transcript,
         videoURL: URL,
         identity: MovieIdentity?,
         modelManager: ModelManager
     ) async -> Transcript {
-        guard !transcript.segments.isEmpty,
+        // 0. Санитайзер до любых потребителей транскрипта
+        let input = await sanitizeTranscriptIfNeeded(transcript, videoURL: videoURL)
+
+        guard !input.segments.isEmpty,
               let container = modelManager.momentFinder.modelContainer else {
-            return transcript
+            return input
         }
 
         let s = modelManager.momentFinder.profile.sampling
@@ -475,14 +490,17 @@ final class WorkspaceModel {
             additionalContext: ["enable_thinking": false])
 
         let result = await TranscriptCorrectionService().corrected(
-            transcript,
+            input,
             movieTitle: identity?.title,
             glossary: self.currentProject?.correctionGlossary ?? CorrectionGlossary(),
             llm: session)
+        // Проход завершён (даже с нулём правок) — фиксируем флаг проекта,
+        // чтобы мгновенный старт не гонял коррекцию повторно
+        self.currentProject?.transcriptCorrected = true
 
         guard !result.applied.isEmpty else {
             Self.log("transcript correction: no changes")
-            return transcript
+            return input
         }
 
         var glossary = self.currentProject?.correctionGlossary ?? CorrectionGlossary()
@@ -496,6 +514,73 @@ final class WorkspaceModel {
         TranscriptionService.saveSidecar(transcript: result.transcript, for: videoURL)
         Self.log("transcript correction: \(result.applied.count) segment(s) fixed, glossary=\(glossary.entries.count) entries")
         return result.transcript
+    }
+
+    /// Санитайзер транскрипта для всех пайплайнов: выбрасывает сегменты чужеродного
+    /// алфавита (галлюцинации Whisper, титры) и водяные знаки, чинит неверную метку
+    /// языка. При изменениях обновляет кэш и проект, перезаписывает SRT-сайдкар,
+    /// сохраняет проект и пишет счётчики в лог; без изменений возвращает вход нетронутым.
+    private func sanitizeTranscriptIfNeeded(_ transcript: Transcript, videoURL: URL) async -> Transcript {
+        let outcome = TranscriptSanitizer.sanitize(transcript)
+        guard outcome.dropped > 0 || outcome.relabeledLanguage else {
+            return transcript
+        }
+        let clean = outcome.transcript
+        self.storedTranscript = clean
+        self.currentProject?.transcript = clean
+        TranscriptionService.saveSidecar(transcript: clean, for: videoURL)
+        if let project = self.currentProject {
+            try? await filmProjectService.saveProject(project)
+        }
+        Self.log("transcript sanitized: \(outcome.dropped) segment(s) dropped, relabeled language: \(outcome.relabeledLanguage)")
+        return clean
+    }
+
+    /// Фоновое обогащение мгновенного старта: однократная LLM-коррекция кэшированного
+    /// транскрипта и интернет-досье фильма, если оно ещё не скачано. Полностью тихая
+    /// деградация: любой сбой — только в лог; экран выбора темы этого не ждёт.
+    private func enrichInstantStartCache(
+        videoURL: URL,
+        modelManager: ModelManager,
+        settings: AppSettings
+    ) async {
+        // 1. LLM-коррекция кэша — один проход на проект (даже если правок не нашлось)
+        if self.currentProject?.transcriptCorrected != true {
+            await modelManager.prepareDirectorIfNeeded()
+            if let cached = self.storedTranscript ?? self.currentProject?.transcript {
+                let corrected = await self.correctedTranscriptIfPossible(
+                    cached,
+                    videoURL: videoURL,
+                    identity: self.detectedMovie ?? self.currentProject?.tmdbMetadata,
+                    modelManager: modelManager)
+                // Фильм не сменился за время прохода — применяем результат
+                if self.job?.url == videoURL {
+                    self.storedTranscript = corrected
+                    self.currentProject?.transcript = corrected
+                }
+            }
+            if let project = self.currentProject {
+                try? await self.filmProjectService.saveProject(project)
+            }
+        }
+
+        // 2. Интернет-досье фильма (Википедия + ключевые слова TMDB); офлайн → тихо без него
+        if self.currentProject?.filmDossier == nil,
+           let identity = self.detectedMovie ?? self.currentProject?.tmdbMetadata {
+            let dossier = await FilmKnowledgeService().fetchDossier(
+                title: identity.title,
+                originalTitle: identity.originalTitle,
+                year: Int(identity.year),
+                tmdbId: Self.tmdbNumericId(from: identity.id),
+                tmdbAPIKey: settings.tmdbAPIKey)
+            if let dossier {
+                self.currentProject?.filmDossier = dossier
+                if let project = self.currentProject {
+                    try? await self.filmProjectService.saveProject(project)
+                }
+                Self.log("film dossier fetched in background: \(dossier.wikiExtract.count) chars wiki, \(dossier.tmdbKeywords.count) keywords")
+            }
+        }
     }
 
     /// «tmdb-12345» → 12345; любой другой id → nil
@@ -543,7 +628,9 @@ final class WorkspaceModel {
         // открываем экран выбора концепта мгновенно (0.01 сек), без повторного Whisper и Gemma!
         if let existingAnalysis = self.thematicAnalysis ?? self.currentProject?.thematicAnalysis,
            let cachedTranscript = self.storedTranscript ?? self.currentProject?.transcript {
-            self.storedTranscript = cachedTranscript
+            // a. Синхронная чистка кэша (быстрая, без LLM и сети): чужеродный алфавит,
+            //    титры-водяные знаки, неверная метка языка — до показа экрана выбора темы
+            self.storedTranscript = await sanitizeTranscriptIfNeeded(cachedTranscript, videoURL: newJob.url)
             self.thematicAnalysis = existingAnalysis
             self.thematicReasoning = existingAnalysis.aiReasoning
             self.discoveredConcepts = existingAnalysis.allConcepts
@@ -559,6 +646,15 @@ final class WorkspaceModel {
                     rottenTomatoes: movie.rottenTomatoesScore)
             }
             Self.log("Instantly loaded cached thematic analysis for '\(newJob.effectiveTitle)': primary concept '\(existingAnalysis.primaryConcept.word)'")
+            // b. Фоновое обогащение кэша: LLM-коррекция (один проход на проект) + досье
+            //    фильма. Экран выбора темы НЕ ждёт эту работу; сбои — только в лог.
+            let enrichmentVideoURL = newJob.url
+            Task {
+                await self.enrichInstantStartCache(
+                    videoURL: enrichmentVideoURL,
+                    modelManager: modelManager,
+                    settings: settings)
+            }
             self.phase = .selectingLongformConcept
             return
         }
@@ -908,7 +1004,7 @@ final class WorkspaceModel {
 
         pipelineTask = Task {
             do {
-                let coordinator = LongformPipelineCoordinator()
+                let coordinator = LongformPipelineCoordinator(protagonistService: self.protagonistFaceService)
                 let result = try await coordinator.buildLongformVideo(
                     sourceURL: currentJob.url,
                     movieTitle: finalMovieTitle,
@@ -989,6 +1085,24 @@ final class WorkspaceModel {
 
         pipelineTask = Task {
             do {
+                // Фолбэк-досье фильма к моменту подтверждения темы: мгновенный старт мог
+                // не успеть скачать его в фоне. Офлайн/сбой → тихо продолжаем без досье.
+                if self.currentProject?.filmDossier == nil,
+                   let identity = self.detectedMovie ?? self.currentProject?.tmdbMetadata {
+                    if let dossier = await FilmKnowledgeService().fetchDossier(
+                        title: identity.title,
+                        originalTitle: identity.originalTitle,
+                        year: Int(identity.year),
+                        tmdbId: Self.tmdbNumericId(from: identity.id),
+                        tmdbAPIKey: settings.tmdbAPIKey) {
+                        self.currentProject?.filmDossier = dossier
+                        if let project = self.currentProject {
+                            try? await self.filmProjectService.saveProject(project)
+                        }
+                        Self.log("film dossier fetched at confirm: \(dossier.wikiExtract.count) chars wiki, \(dossier.tmdbKeywords.count) keywords")
+                    }
+                }
+
                 // Адаптивные LLM-названия актов под фильм и тему; при недоступности LLM — nil и шаблонные дескрипторы
                 let llmActs: [LongformActDescriptor]?
                 if let modelManager {
@@ -1015,7 +1129,13 @@ final class WorkspaceModel {
                     dossier: self.currentProject?.filmDossier,
                     llm: modelManager?.momentFinder.modelContainer
                 )
-                let validatedMoments = TranscriptMomentSearchService().validateMoments(proposed, in: transcript)
+                // Реальная длительность видео (job → проект) — якорь для безмолвных
+                // культ-моментов; НЕ конец транскрипта: за речью идут титры фильма.
+                let filmDuration: Double? = currentJob.durationSeconds > 0
+                    ? currentJob.durationSeconds
+                    : self.currentProject?.durationSeconds
+                let validatedMoments = TranscriptMomentSearchService().validateMoments(
+                    proposed, in: transcript, filmDuration: filmDuration)
                 let cultMoments: [CultMoment]
                 if validatedMoments.isEmpty {
                     cultMoments = self.currentProject?.cultMoments ?? []
@@ -1029,7 +1149,7 @@ final class WorkspaceModel {
                     try? await self.filmProjectService.saveProject(project)
                 }
 
-                let coordinator = LongformPipelineCoordinator()
+                let coordinator = LongformPipelineCoordinator(protagonistService: self.protagonistFaceService)
                 let result = try await coordinator.buildLongformVideo(
                     sourceURL: currentJob.url,
                     movieTitle: finalMovieTitle,
@@ -1370,9 +1490,10 @@ final class WorkspaceModel {
             // 1. Stage 2: Transcript (5% -> 45%)
             let transcript: Transcript
             if let cached = self.storedTranscript ?? self.currentProject?.transcript {
-                transcript = cached
-                self.storedTranscript = cached
-                Self.log("Using cached transcript for shorts: \(cached.segments.count) segments")
+                // Санитайзер и для кэша: legacy-проекты могли сохраниться до появления чистки
+                transcript = await sanitizeTranscriptIfNeeded(cached, videoURL: job.url)
+                self.storedTranscript = transcript
+                Self.log("Using cached transcript for shorts: \(transcript.segments.count) segments")
             } else {
                 phase = .transcribing
                 progressTracker.startTranscription(totalSeconds: job.durationSeconds)
@@ -1885,10 +2006,10 @@ final class WorkspaceModel {
         }
     }
 
-    // MARK: - Timing logs (stderr; visible when launched from the terminal)
+    // MARK: - Timing logs (os_log; видны в Console.app и `log stream`)
 
     nonisolated static func log(_ message: String) {
-        FileHandle.standardError.write(Data("[shortcast/pipeline] \(message)\n".utf8))
+        pipelineLogger.notice("\(message, privacy: .public)")
     }
 
     /// Formatted seconds elapsed between two dates (defaults `to` = now).
@@ -2101,17 +2222,29 @@ final class WorkspaceModel {
     }
 
     /// Заново создаёт кинематографическую обложку YouTube для готового эссе по тем же
-    /// актам и концепту. Файл всегда создаётся новый (UUID), а прошлый кадр обложки
-    /// исключается из выборки — каждая перегенерация реально меняет картинку.
-    /// Прежний файл обложки удаляется после успеха, проект сохраняется.
+    /// актам и концепту. Файл всегда создаётся новый (UUID), а ВСЕ прошлые кадры обложки
+    /// (история usedThumbnailTimes + текущий) исключаются из выборки — каждая
+    /// перегенерация реально меняет картинку. Прежний файл обложки удаляется после
+    /// успеха, проект сохраняется.
     func regenerateEssayThumbnail() async {
         guard !isRegeneratingEssayThumbnail else { return }
+        // Защита от lost-update: пока идёт сборка/перерендер эссе, результат будет
+        // перезаписан пайплайном — обложку не трогаем, только пишем в лог.
+        // (pipelineTask.isCancelled у ЗАВЕРШЁННОЙ задачи тоже false, поэтому
+        // живая сборка детектится по фазе, а не по флагу отмены задачи.)
+        if case .buildingLongform = phase {
+            Self.log("regenerateEssayThumbnail skipped: longform build is still running")
+            return
+        }
         guard let result = longformResult ?? currentProject?.longformResult else { return }
-        guard let sourceURL = job?.url ?? currentProject?.sourceMovieURL else {
+        // Концепт — из арки САМОГО эссе: перегенерируем обложку этого ролика,
+        // а не текущий выбранный концепт проекта (он мог смениться после сборки).
+        let concept = result.arc.concept
+        // Исходник — файл фильма проекта; job сессии мог указывать на другое видео
+        guard let sourceURL = currentProject?.sourceMovieURL ?? job?.url else {
             errorMessage = "Не найден исходный файл фильма — не удалось перегенерировать обложку."
             return
         }
-        let concept = currentProject?.selectedConcept ?? result.arc.concept
         // Всегда НОВЫЙ UUID-файл — никогда не перезаписываем старую обложку по тому же URL
         let outputURL = result.outputURL
             .deletingLastPathComponent()
@@ -2120,21 +2253,28 @@ final class WorkspaceModel {
         isRegeneratingEssayThumbnail = true
         defer { isRegeneratingEssayThumbnail = false }
         do {
-            let generator = LongformThumbnailGenerator()
+            // Общий сервис протагониста: кэш принта героя делится с исходной сборкой
+            let generator = LongformThumbnailGenerator(protagonistService: protagonistFaceService)
+            // История исключений: все прошлые кадры + текущий кадр обложки
+            let excludedTimes = result.usedThumbnailTimes + [result.thumbnailFrameTime].compactMap { $0 }
             let thumbnail = try await generator.generateThumbnail(
                 sourceAsset: AVURLAsset(url: sourceURL),
                 segments: result.arc.segments,
                 concept: concept,
                 movieTitle: result.arc.movieTitle,
                 outputURL: outputURL,
-                excludedTime: result.thumbnailFrameTime)
+                excludedTimes: excludedTimes)
+            var usedTimes = result.usedThumbnailTimes
+            if let previousFrame = result.thumbnailFrameTime { usedTimes.append(previousFrame) }
+            usedTimes.append(thumbnail.frameTime)
             let updated = LongformBuildResult(
                 outputURL: result.outputURL,
                 arc: result.arc,
                 metadata: result.metadata,
                 duration: result.duration,
                 thumbnailURL: thumbnail.url,
-                thumbnailFrameTime: thumbnail.frameTime)
+                thumbnailFrameTime: thumbnail.frameTime,
+                usedThumbnailTimes: usedTimes)
             longformResult = updated
             currentProject?.longformResult = updated
             if let project = currentProject {
