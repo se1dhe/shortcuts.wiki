@@ -2,16 +2,16 @@ import Foundation
 import MLXLMCommon
 import OSLog
 
-private typealias CorrectionResult = (transcript: Transcript, applied: [(original: String, corrected: String)])
-
 /// Локальная LLM-правка подозрительных сегментов транскрипта Whisper — полностью офлайн.
 /// Паттерн сессии зеркалит MomentFinderService (ChatSession + streamResponse + ретраи
-/// невалидного JSON), гонка с таймаутом — LongformActNamingService. Любой сбой, таймаут
-/// или отсутствие изменений → исходный транскрипт и пустой список правок: деградация
-/// незаметна, как будто коррекции не было (SOLID: один сервис — одна ответственность).
+/// невалидного JSON). Гонка с таймаутом — пер-чанковая: один зависший чанк не сжигает
+/// весь проход, правки предыдущих чанков сохраняются, а статус CorrectionOutcome даёт
+/// вызывающему понять, можно ли фиксировать флаг «транскрипт скорректирован» (SOLID:
+/// один сервис — одна ответственность).
 actor TranscriptCorrectionService {
 
-    private static let requestTimeoutSeconds: TimeInterval = 120
+    /// Пер-чанковый бюджет гонки: зависший чанк обрезается таймаутом и не сжигает проход.
+    static let perChunkTimeoutSeconds: TimeInterval = 100
     /// Верхняя граница чанка в символах: сегмент + соседи ±1 должны влезать в контекст.
     private static let maxChunkChars = 8000
 
@@ -20,69 +20,121 @@ actor TranscriptCorrectionService {
         let text: String
     }
 
-    /// Один проход: подозрительные сегменты → LLM → исправленный транскрипт + список
-    /// применённых пар (wiring-агент копит их в CorrectionGlossary фильма).
+    /// Итог прохода коррекции. Статус отличает чистое завершение (флаг проекта можно
+    /// фиксировать) от таймаута/сбоя чанка (флаг не ставим, следующий прогон ретраит);
+    /// applied всегда несёт уже применённые частичные правки.
+    struct CorrectionOutcome: Sendable {
+        let transcript: Transcript
+        let applied: [(original: String, corrected: String)]
+        let status: Status
+
+        enum Status: Sendable, Equatable {
+            case completed
+            case timedOut
+            case failed
+        }
+    }
+
+    /// Исход гонки одного чанка: nil-обёртка = первым тикнул таймаут (отличаем от .failed).
+    private enum ChunkRun: Sendable {
+        case completed([SegmentCorrection])
+        case failed
+    }
+
+    /// Один проход: подозрительные сегменты → LLM → исход коррекции (исправленный
+    /// транскрипт, применённые пары для CorrectionGlossary фильма, статус прохода).
     /// nonisolated: тело опирается только на параметры и статики; в изолированном методе
-    /// sending-llm, захваченный замыканием addTask, считался бы гонкой с контекстом актора.
+    /// sending-llm, захваченный замыканием-раннером, считался бы гонкой с контекстом актора.
     nonisolated func corrected(
         _ transcript: Transcript,
         movieTitle: String?,
         glossary: CorrectionGlossary,
         llm: sending ChatSession
-    ) async -> (transcript: Transcript, applied: [(original: String, corrected: String)]) {
+    ) async -> CorrectionOutcome {
         let suspicious = transcript.segments.indices.filter {
             TranscriptSuspicion.isSuspicious(transcript.segments[$0])
         }
-        guard !suspicious.isEmpty else { return (transcript, []) }
+        guard !suspicious.isEmpty else {
+            return CorrectionOutcome(transcript: transcript, applied: [], status: .completed)
+        }
 
-        // nonisolated(unsafe): sending-параметр, переданный в sending-замыкание addTask,
+        // nonisolated(unsafe): sending-параметр, переданный в @Sendable-замыкание-раннер,
         // иначе считается гонкой с контекстом (RegionIsolation) — двойной sending-hop
         // компилятор не доказывает. Безопасно: после захвата сессию здесь не трогаем,
-        // владение целиком переходит в correctChunks (единственный вызов streamResponse).
+        // владение целиком переходит в замыкание (единственный вызов streamResponse).
         nonisolated(unsafe) let session = llm
-        let outcome: CorrectionResult? = await withTaskGroup(of: CorrectionResult?.self) { group in
-            group.addTask {
-                await Self.correctChunks(
-                    transcript, suspicious: suspicious,
-                    movieTitle: movieTitle, glossary: glossary, llm: session)
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(Self.requestTimeoutSeconds * 1_000_000_000))
-                return nil
-            }
-            let result = await group.next() ?? nil
-            group.cancelAll()
-            return result
-        }
-        return outcome ?? (transcript, [])
+        // Правка — задача с одним верным ответом: низкая температура и скромный бюджет токенов.
+        var params = session.generateParameters
+        params.maxTokens = 2048
+        params.temperature = 0.2
+        session.generateParameters = params
+
+        let chunks = Self.chunks(segments: transcript.segments, suspicious: suspicious)
+        let result = await Self.correctChunksWithRunner(
+            transcript,
+            chunks: chunks,
+            runner: { prompt in await Self.correctionsBatch(for: prompt, llm: session) },
+            movieTitle: movieTitle,
+            glossary: glossary)
+        let applied = Self.apply(result.corrections, to: transcript)
+        return CorrectionOutcome(
+            transcript: applied.transcript,
+            applied: applied.applied,
+            status: result.status)
     }
 
     // MARK: - LLM pass
 
-    /// Правка чанков подряд; nil при любом сбое (вызывающий вернёт исходный транскрипт).
-    /// static, чтобы отправлять в sending-замыкание таймаута без захвата изолированного self.
-    private static func correctChunks(
+    /// Правка чанков подряд с пер-чанковой гонкой таймаута. Таймаут/сбой одного чанка
+    /// останавливает проход, но НЕ бросает: накопленные правки предыдущих чанков
+    /// сохраняются и возвращаются со статусом .timedOut/.failed. static — можно
+    /// отправлять в @Sendable-замыкания без захвата изолированного self; runner
+    /// внедряется тестами (спящие/nil-варианты), продакшн передаёт обёртку батч-вызова.
+    /// @escaping обязателен: group.addTask захватывает замыкание (единственное
+    /// отклонение от сигнатуры в дизайне). movieTitle/glossary/timeout дефолтятся
+    /// ради совместимости: продакшн передаёт явные значения, тестам хватает 3 аргументов.
+    static func correctChunksWithRunner(
         _ transcript: Transcript,
-        suspicious: [Int],
-        movieTitle: String?,
-        glossary: CorrectionGlossary,
-        llm: sending ChatSession
-    ) async -> CorrectionResult? {
-        // Правка — задача с одним верным ответом: низкая температура и скромный бюджет токенов.
-        var params = llm.generateParameters
-        params.maxTokens = 2048
-        params.temperature = 0.2
-        llm.generateParameters = params
-
+        chunks: [Chunk],
+        runner: @escaping @Sendable (String) async -> [SegmentCorrection]?,
+        movieTitle: String? = nil,
+        glossary: CorrectionGlossary = CorrectionGlossary(),
+        timeout: TimeInterval = TranscriptCorrectionService.perChunkTimeoutSeconds
+    ) async -> (corrections: [SegmentCorrection], status: CorrectionOutcome.Status) {
+        guard !chunks.isEmpty else { return ([], .completed) }
+        Self.log("correction pass: \(chunks.count) chunk(s) over \(transcript.segments.count) segment(s)")
         var allCorrections: [SegmentCorrection] = []
-        for chunk in Self.chunks(segments: transcript.segments, suspicious: suspicious) {
+        for (index, chunk) in chunks.enumerated() {
             let prompt = Self.userPrompt(
                 chunk: chunk, segments: transcript.segments,
                 movieTitle: movieTitle, glossary: glossary)
-            guard let batch = await Self.correctionsBatch(for: prompt, llm: llm) else { return nil }
-            allCorrections.append(contentsOf: batch)
+            // Пер-чанковая гонка: nil-обёртка ChunkRun? = первым тикнул таймаут.
+            let run: ChunkRun? = await withTaskGroup(of: ChunkRun?.self) { group in
+                group.addTask {
+                    if let batch = await runner(prompt) { return ChunkRun.completed(batch) }
+                    return ChunkRun.failed
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    return nil
+                }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
+            }
+            switch run {
+            case .some(.completed(let batch)):
+                allCorrections.append(contentsOf: batch)
+                Self.log("chunk \(index + 1)/\(chunks.count): \(batch.count) correction(s)")
+            case .some(.failed):
+                Self.log("chunk \(index + 1)/\(chunks.count) failed, keeping \(allCorrections.count) correction(s) from earlier chunks")
+                return (allCorrections, .failed)
+            case .none:
+                Self.log("chunk \(index + 1)/\(chunks.count) timed out after \(Int(timeout))s, keeping \(allCorrections.count) correction(s) from earlier chunks")
+                return (allCorrections, .timedOut)
+            }
         }
-        return Self.apply(allCorrections, to: transcript)
+        return (allCorrections, .completed)
     }
 
     /// Один чанк → LLM → массив правок. Невалидный JSON → до 2 повторов со строгим
@@ -111,7 +163,7 @@ actor TranscriptCorrectionService {
 
     // MARK: - Chunks + prompt
 
-    private struct Chunk {
+    struct Chunk: Sendable {
         var indices: [Int] = []
         var suspicious: Set<Int> = []
         var chars = 0
@@ -119,7 +171,8 @@ actor TranscriptCorrectionService {
 
     /// Группирует подозрительные сегменты (каждый с соседями ±1 для контекста) в чанки
     /// ≤ maxChunkChars; соседние подозрительные сегменты с общими соседями склеиваются.
-    private static func chunks(segments: [TranscriptSegment], suspicious: [Int]) -> [Chunk] {
+    /// internal: тесты собирают чанки этим же кодом для correctChunksWithRunner.
+    static func chunks(segments: [TranscriptSegment], suspicious: [Int]) -> [Chunk] {
         var chunks: [Chunk] = []
         var chunk = Chunk()
         var inChunk = Set<Int>()

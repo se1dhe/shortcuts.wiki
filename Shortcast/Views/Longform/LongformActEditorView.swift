@@ -862,6 +862,7 @@ struct LongformActEditorView: View {
                 type: act.type,
                 title: act.title,
                 dramaticBeat: act.dramaticBeat,
+                tagline: act.actIndex < arc.acts.count ? arc.acts[act.actIndex].tagline : nil,
                 segments: segs
             ))
         }
@@ -872,7 +873,8 @@ struct LongformActEditorView: View {
             concept: arc.concept,
             acts: updatedActs,
             summary: arc.summary,
-            mood: arc.mood
+            mood: arc.mood,
+            cultMoments: arc.cultMoments
         )
 
         onApply(updatedArc)

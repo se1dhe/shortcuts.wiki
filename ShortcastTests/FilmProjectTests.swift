@@ -103,4 +103,96 @@ struct FilmProjectTests {
 
         try? FileManager.default.removeItem(at: tempDir)
     }
+
+    // MARK: - Essay Director: кэш-поля и tagline актов
+
+    @Test("Легаси-JSON проекта без полей AI-режиссёра декодируется с nil")
+    func testLegacyProjectWithoutEssayDirectorFields() throws {
+        let legacy: [String: Any] = [
+            "id": UUID().uuidString,
+            "sourceMovieURL": "file:///tmp/old-film.mp4",
+            "movieFileName": "old-film.mp4",
+            "movieTitle": "Старый фильм",
+            "durationSeconds": 120.0,
+            "scenes": [],
+            "discoveredConcepts": [],
+            "candidates": [],
+            "createdAt": Date().timeIntervalSinceReferenceDate,
+            "updatedAt": Date().timeIntervalSinceReferenceDate
+        ]
+        let data = try JSONSerialization.data(withJSONObject: legacy)
+        let project = try JSONDecoder().decode(FilmProject.self, from: data)
+        #expect(project.filmBeatMap == nil)
+        #expect(project.essayReviewRating == nil)
+        #expect(project.essayReviewNotes == nil)
+    }
+
+    @Test("Roundtrip проекта с бит-картой и полями ревью сохраняет значения")
+    func testProjectEssayDirectorFieldsRoundtrip() throws {
+        let project = FilmProject(
+            sourceMovieURL: URL(fileURLWithPath: "/tmp/revolver.mkv"),
+            movieFileName: "revolver.mkv",
+            movieTitle: "Револьвер",
+            durationSeconds: 6000.0,
+            filmBeatMap: FilmBeatMap(
+                conceptWord: "Эго",
+                movieTitle: "Револьвер",
+                beats: [
+                    FilmBeat(
+                        name: "Правила игры",
+                        positionPercentStart: 0.0,
+                        positionPercentEnd: 22.0,
+                        oneLine: "Знакомство с героем и его внутренним врагом"
+                    )
+                ]
+            ),
+            essayReviewRating: 8.5,
+            essayReviewNotes: "Целостно, финал силён."
+        )
+
+        let data = try JSONEncoder().encode(project)
+        let restored = try JSONDecoder().decode(FilmProject.self, from: data)
+
+        #expect(restored.filmBeatMap == project.filmBeatMap)
+        #expect(restored.filmBeatMap?.beats.first?.name == "Правила игры")
+        #expect(restored.essayReviewRating == 8.5)
+        #expect(restored.essayReviewNotes == "Целостно, финал силён.")
+        #expect(restored.movieTitle == project.movieTitle)
+        #expect(restored.durationSeconds == project.durationSeconds)
+    }
+
+    @Test("LongformAct без tagline декодируется из легаси-JSON арки")
+    func testLongformActLegacyDecode() throws {
+        let legacy = """
+        {"type":"Хук и Тезис","title":"Иллюзия комфорта","dramaticBeat":"Вещи начинают владеть тобой","segments":[{"start":10.0,"end":70.0}]}
+        """
+        let act = try JSONDecoder().decode(LongformAct.self, from: Data(legacy.utf8))
+        #expect(act.tagline == nil)
+        #expect(act.type == .hook)
+        #expect(act.title == "Иллюзия комфорта")
+        #expect(act.segments == [TimeSegment(start: 10.0, end: 70.0)])
+    }
+
+    @Test("LongformAct с tagline проходит roundtrip; без tagline член-инициализация даёт nil")
+    func testLongformActTaglineRoundtrip() throws {
+        let act = LongformAct(
+            type: .catharsis,
+            title: "Мы встретились в странный период",
+            dramaticBeat: "Катарсис освобождения",
+            tagline: "Разрушение небоскрёбов",
+            segments: [TimeSegment(start: 100.0, end: 160.0)]
+        )
+        let restored = try JSONDecoder().decode(LongformAct.self, from: JSONEncoder().encode(act))
+        #expect(restored == act)
+        #expect(restored.tagline == "Разрушение небоскрёбов")
+
+        // Существующие call sites без tagline продолжают компилироваться (дефолт nil)
+        let legacyShape = LongformAct(
+            type: .catharsis,
+            title: "Мы встретились в странный период",
+            dramaticBeat: "Катарсис освобождения",
+            segments: [TimeSegment(start: 100.0, end: 160.0)]
+        )
+        #expect(legacyShape.tagline == nil)
+    }
 }

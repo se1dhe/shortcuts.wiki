@@ -32,6 +32,9 @@ struct ThematicConceptSelectionSheet: View {
     @AppStorage("shortcast.longform.antiCopyrightEnabled") private var antiCopyrightEnabled: Bool = true
     @AppStorage("shortcast.longform.antiCopyrightPreset") private var antiCopyrightPreset: AntiCopyrightPreset = .cinemaShield
 
+    // AI-режиссёр эссе: LLM-композиция актов (ключ читает WorkspaceModel через UserDefaults)
+    @AppStorage("shortcast.longform.aiEssayDirector") private var aiEssayDirector = true
+
     private var customAudioURL: URL? {
         get {
             guard !customAudioPath.isEmpty, FileManager.default.fileExists(atPath: customAudioPath) else { return nil }
@@ -621,6 +624,25 @@ struct ThematicConceptSelectionSheet: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.06)))
+
+                // 4. AI-режиссёр эссе (LLM-композиция актов; ключ shortcast.longform.aiEssayDirector)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Toggle("AI-режиссёр эссе", isOn: $aiEssayDirector)
+                            .font(.subheadline.weight(.semibold))
+                            .toggleStyle(.switch)
+                            .help("Локальная нейросеть размечает драматургию фильма и отбирает сцены каждого акта. Выключите, чтобы вернуться к быстрому эвристическому монтажу.")
+
+                        Spacer()
+                    }
+
+                    Text("Локальная нейросеть размечает драматургию фильма и отбирает сцены каждого акта. Добавляет несколько минут к сборке. Выключено — прежний эвристический монтаж.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)

@@ -137,4 +137,123 @@ struct LongformSubtitleRendererTests {
             #expect(!line.trimmingCharacters(in: .whitespaces).isEmpty)
         }
     }
+
+    // MARK: Карточки актов (Act Transition Cards) — tagline от AI-режиссёра
+
+    /// Контейнер карточки акта ищем по анимации actTypography_<index> среди субслоёв оверлея.
+    private func findActCardContainer(in overlay: CALayer, actIndex: Int) -> CALayer? {
+        let containers = overlay.sublayers?.flatMap { rootLayer -> [CALayer] in
+            (rootLayer.sublayers ?? []).filter { layer in
+                (layer.animationKeys() ?? []).contains { $0 == "actTypography_\(actIndex)" }
+            }
+        } ?? []
+        return containers.first
+    }
+
+    private func makeActs(secondActTagline: String?) -> [LongformAct] {
+        // tagline присваиваем мутацией: позиция поля в memberwise-инициализаторе
+        // принадлежит агенту A (контракт — после dramaticBeat), тесту она безразлична.
+        var second = LongformAct(
+            type: .downfall,
+            title: "Падение и Испытание",
+            dramaticBeat: "Герой теряет опору",
+            segments: [TimeSegment(start: 70, end: 150)])
+        second.tagline = secondActTagline
+        return [
+            LongformAct(
+                type: .hook,
+                title: "Хук и Тезис",
+                dramaticBeat: "Завязка истории",
+                segments: [TimeSegment(start: 0, end: 60)]),
+            second,
+        ]
+    }
+
+    @Test("Карточка акта с tagline: три текстовых субслоя (надстрочник, tagline, заголовок) плюс линия")
+    func testActCardWithTaglineHasThreeTextLayers() async throws {
+        let renderer = LongformSubtitleRenderer()
+        let concept = ThematicConcept(
+            word: "СЧАСТЬЕ",
+            tagline: "Никому не позволяй говорить, что ты не сможешь",
+            philosophicalPremise: "Мечта и ответственность",
+            suggestedTitle: "В погоне за счастьем",
+            accentColorHex: "#FFE45C"
+        )
+
+        let overlay = await renderer.makeOverlayLayer(
+            renderSize: CGSize(width: 1920, height: 1080),
+            concept: concept,
+            timedPhrases: [],
+            acts: makeActs(secondActTagline: "правила игры просты"),
+            actStartTimes: [2.5, 70.0],
+            totalDuration: 300.0,
+            movieTitle: "В погоне за счастьем"
+        )
+
+        guard let container = findActCardContainer(in: overlay, actIndex: 1) else {
+            Issue.record("Expected an act card container for act index 1")
+            return
+        }
+        guard let sublayers = container.sublayers else {
+            Issue.record("Expected the act card container to have sublayers")
+            return
+        }
+
+        // Текстовые субслои несут отрисованный contents; линия — только backgroundColor
+        let textLayers = sublayers.filter { $0.contents != nil }
+        let lineLayers = sublayers.filter { $0.backgroundColor != nil }
+        #expect(textLayers.count == 3, "Part + tagline + title expected as text sublayers")
+        #expect(lineLayers.count == 1, "Exactly one accent line expected")
+        #expect(sublayers.count == 4)
+
+        // Порядок вёрстки сверху вниз: надстрочник → tagline → заголовок (y растет вверх)
+        let partLayer = textLayers[0]
+        let taglineLayer = textLayers[1]
+        let titleLayer = textLayers[2]
+        #expect(partLayer.frame.minY >= taglineLayer.frame.maxY, "Tagline must sit below the part overline")
+        #expect(taglineLayer.frame.minY >= titleLayer.frame.maxY, "Tagline must sit above the act title")
+
+        // Tagline строго по горизонтальному центру контейнера
+        #expect(abs(taglineLayer.frame.midX - container.frame.width / 2.0) < 1.0)
+
+        // Tagline мельче заголовка (Russo One 15pt против 34pt)
+        #expect(taglineLayer.frame.height < titleLayer.frame.height)
+    }
+
+    @Test("Карточка акта без tagline: два текстовых субслоя плюс линия — как раньше")
+    func testActCardWithoutTaglineHasTwoTextLayers() async throws {
+        let renderer = LongformSubtitleRenderer()
+        let concept = ThematicConcept(
+            word: "СЧАСТЬЕ",
+            tagline: "Никому не позволяй говорить, что ты не сможешь",
+            philosophicalPremise: "Мечта и ответственность",
+            suggestedTitle: "В погоне за счастьем",
+            accentColorHex: "#FFE45C"
+        )
+
+        let overlay = await renderer.makeOverlayLayer(
+            renderSize: CGSize(width: 1920, height: 1080),
+            concept: concept,
+            timedPhrases: [],
+            acts: makeActs(secondActTagline: nil),
+            actStartTimes: [2.5, 70.0],
+            totalDuration: 300.0,
+            movieTitle: "В погоне за счастьем"
+        )
+
+        guard let container = findActCardContainer(in: overlay, actIndex: 1) else {
+            Issue.record("Expected an act card container for act index 1")
+            return
+        }
+        guard let sublayers = container.sublayers else {
+            Issue.record("Expected the act card container to have sublayers")
+            return
+        }
+
+        let textLayers = sublayers.filter { $0.contents != nil }
+        let lineLayers = sublayers.filter { $0.backgroundColor != nil }
+        #expect(textLayers.count == 2, "Part + title only — today's shape")
+        #expect(lineLayers.count == 1)
+        #expect(sublayers.count == 3)
+    }
 }

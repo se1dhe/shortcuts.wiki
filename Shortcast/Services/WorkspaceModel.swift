@@ -489,31 +489,41 @@ final class WorkspaceModel {
             generateParameters: params,
             additionalContext: ["enable_thinking": false])
 
-        let result = await TranscriptCorrectionService().corrected(
+        let outcome = await TranscriptCorrectionService().corrected(
             input,
             movieTitle: identity?.title,
             glossary: self.currentProject?.correctionGlossary ?? CorrectionGlossary(),
             llm: session)
-        // Проход завершён (даже с нулём правок) — фиксируем флаг проекта,
-        // чтобы мгновенный старт не гонял коррекцию повторно
-        self.currentProject?.transcriptCorrected = true
 
-        guard !result.applied.isEmpty else {
+        // Флаг фиксируем ТОЛЬКО на чистом завершении прохода (даже с нулём правок):
+        // таймаут/сбой чанка оставляют transcriptCorrected нетронутым, и retry-гейт в
+        // enrichInstantStartCache прогонит коррекцию повторно. Частичные правки при
+        // этом не теряются — глоссарий/сайдкар/сохранение ниже работают по applied.
+        switch outcome.status {
+        case .completed:
+            self.currentProject?.transcriptCorrected = true
+        case .timedOut:
+            Self.log("transcript correction: chunk timed out, will retry later (\(outcome.applied.count) partial fix(es) kept)")
+        case .failed:
+            Self.log("transcript correction: chunk failed, will retry later (\(outcome.applied.count) partial fix(es) kept)")
+        }
+
+        guard !outcome.applied.isEmpty else {
             Self.log("transcript correction: no changes")
             return input
         }
 
         var glossary = self.currentProject?.correctionGlossary ?? CorrectionGlossary()
-        for pair in result.applied {
+        for pair in outcome.applied {
             glossary.append(original: pair.original, corrected: pair.corrected)
         }
         self.currentProject?.correctionGlossary = glossary
         if let project = self.currentProject {
             try? await filmProjectService.saveProject(project)
         }
-        TranscriptionService.saveSidecar(transcript: result.transcript, for: videoURL)
-        Self.log("transcript correction: \(result.applied.count) segment(s) fixed, glossary=\(glossary.entries.count) entries")
-        return result.transcript
+        TranscriptionService.saveSidecar(transcript: outcome.transcript, for: videoURL)
+        Self.log("transcript correction: \(outcome.applied.count) segment(s) fixed, glossary=\(glossary.entries.count) entries")
+        return outcome.transcript
     }
 
     /// Санитайзер транскрипта для всех пайплайнов: выбрасывает сегменты чужеродного
@@ -1149,6 +1159,58 @@ final class WorkspaceModel {
                     try? await self.filmProjectService.saveProject(project)
                 }
 
+                // AI-режиссёр эссе: бит-карта фильма (окна актов из драматургии) + LLM-композиция
+                // актов поверх механических меню кандидатов. Тумблер OFF / LLM недоступна →
+                // composedArc = nil → прежний эвристический монтаж координатора.
+                var composedArc: LongformNarrativeArc?
+                var compositionReport: EssayCompositionReport?
+                var directorContainer: ModelContainer?
+                let aiDirectorEnabled = UserDefaults.standard.object(forKey: "shortcast.longform.aiEssayDirector") as? Bool ?? true
+                if let modelManager, aiDirectorEnabled {
+                    await modelManager.prepareDirectorIfNeeded()
+                    if let container = modelManager.momentFinder.modelContainer {
+                        directorContainer = container
+                        var beats: [FilmBeat]? = (self.currentProject?.filmBeatMap?.conceptWord == concept.word)
+                            ? self.currentProject?.filmBeatMap?.beats
+                            : nil
+                        if beats == nil {
+                            self.phase = .buildingLongform(fraction: 0.05, step: "Драматургический разбор фильма (ИИ)...")
+                            let sample = LongformThematicService.stratifiedThematicSample(from: transcript)
+                            if let map = await EssayBeatMapService().proposeBeatMap(
+                                movieTitle: finalMovieTitle,
+                                concept: concept,
+                                transcriptSample: sample,
+                                dossier: self.currentProject?.filmDossier,
+                                llm: container) {
+                                beats = map.beats
+                                self.currentProject?.filmBeatMap = map
+                                if let project = self.currentProject {
+                                    try? await self.filmProjectService.saveProject(project)
+                                }
+                                Self.log("essay director: beat map cached, \(map.beats.count) beats")
+                            }
+                        }
+                        let composed = await EssayDirectorService().composeArc(
+                            from: transcript,
+                            concept: concept,
+                            movieTitle: finalMovieTitle,
+                            beats: beats,
+                            llmActs: llmActs,
+                            cultMoments: cultMoments,
+                            filmDuration: filmDuration,
+                            targetDuration: 780.0,
+                            llm: container
+                        ) { [weak self] frac, step in
+                            Task { @MainActor in
+                                self?.phase = .buildingLongform(fraction: frac, step: step)
+                            }
+                        }
+                        composedArc = composed.arc
+                        compositionReport = composed.report
+                        Self.log("essay director: arc composed, act sources = \(composed.report.actOutcomes.map(\.source.rawValue))")
+                    }
+                }
+
                 let coordinator = LongformPipelineCoordinator(protagonistService: self.protagonistFaceService)
                 let result = try await coordinator.buildLongformVideo(
                     sourceURL: currentJob.url,
@@ -1156,14 +1218,16 @@ final class WorkspaceModel {
                     transcript: transcript,
                     concept: concept,
                     audioSettings: audioSettings,
-                    existingArc: nil,
+                    existingArc: composedArc,
                     llmActs: llmActs,
                     cultMoments: cultMoments,
                     workingDirectory: workDir
-                ) { [weak self] frac, step in
+                ) { [weak self, aiPath = composedArc != nil] frac, step in
+                    // С AI-композицией стадии ИИ уже прошли (0.05–0.24) — рендер занимает 0.25–0.95
+                    let f = aiPath ? 0.25 + 0.70 * frac : frac
                     Task { @MainActor in
-                        self?.longformBuildProgress = (frac, step)
-                        self?.phase = .buildingLongform(fraction: frac, step: step)
+                        self?.longformBuildProgress = (f, step)
+                        self?.phase = .buildingLongform(fraction: f, step: step)
                     }
                 }
                 self.longformResult = result
@@ -1172,6 +1236,44 @@ final class WorkspaceModel {
                 if let project = self.currentProject {
                     try? await self.filmProjectService.saveProject(project)
                 }
+
+                // Ревью целостности смонтированного эссе: ровно одна попытка, и только когда
+                // работал AI-режиссёр. rating < 7 и механически применимые правки → один
+                // перерендер исправленной аркой; иначе результат остаётся как есть.
+                if let container = directorContainer, let report = compositionReport {
+                    self.phase = .buildingLongform(fraction: 0.97, step: "Финальная сверка целостности эссе (ИИ)...")
+                    let outline = EssayOutlineReviewService.buildOutline(
+                        arc: result.arc, report: report, transcript: transcript)
+                    if let review = await EssayOutlineReviewService().review(
+                        outlineText: outline.text, concept: concept, llm: container) {
+                        // Отмена (сброс/новый запуск) не должна доходить до персиста ревью
+                        // и перерендера: экранное состояние уже принадлежит новому запуску.
+                        if Task.isCancelled { return }
+                        self.currentProject?.essayReviewRating = review.rating
+                        self.currentProject?.essayReviewNotes = String(review.reasoning.prefix(500))
+                        if let project = self.currentProject {
+                            try? await self.filmProjectService.saveProject(project)
+                        }
+                        Self.log("essay review: rating \(review.rating), fixes proposed \(review.fixes.count)")
+                        if review.rating < EssayOutlineReviewService.acceptThreshold,
+                           let fixedArc = EssayOutlineReviewService.applyFixes(
+                            review.fixes, to: result.arc, outline: outline,
+                            actBudgets: report.actBudgets) {
+                            Self.log("essay review: applying fixes, rebuilding once")
+                            startLongformRebuild(
+                                concept: concept,
+                                existingArc: fixedArc,
+                                settings: settings,
+                                initialStep: "Перерендер с правками AI-режиссёра...",
+                                errorPrefix: "Ошибка перерендера эссе")
+                            return
+                        }
+                    }
+                    // review() глотает отмену задачи и молча возвращает nil — тогда хвост
+                    // задачи не должен затаптывать phase нового запуска финальными мутациями.
+                    if Task.isCancelled { return }
+                }
+                self.phase = .buildingLongform(fraction: 1.0, step: "Эссе готово!")
                 self.phase = .longformResults
             } catch is CancellationError {
                 // A reset or a new render explicitly cancels this task. Do not

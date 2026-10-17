@@ -221,7 +221,7 @@ struct TranscriptCorrectionTests {
         #expect(decoded.segments[0].noSpeechProb == 0.12)
     }
 
-    @Test("Легаси-JSON без confidence-полей декодится в nil")
+    @Test("Легаси-JSON без confidence-полей декодируется в nil")
     func testLegacyTranscriptDecodesWithoutConfidence() throws {
         let legacy = """
         {"segments":[{"start":0.0,"end":2.5,"text":"Привет мир","words":[]}],"language":"ru"}
@@ -231,5 +231,97 @@ struct TranscriptCorrectionTests {
         #expect(decoded.segments[0].text == "Привет мир")
         #expect(decoded.segments[0].avgLogprob == nil)
         #expect(decoded.segments[0].noSpeechProb == nil)
+    }
+
+    // MARK: (f) Пер-чанковый race коррекции (таймаут/сбой одного чанка не сжигает проход)
+
+    private func makeChunkyTranscript() -> Transcript {
+        Transcript(segments: [
+            TranscriptSegment(start: 0, end: 2.0, text: "Подозрительный сегмент раз"),
+            TranscriptSegment(start: 2.5, end: 5.0, text: "Соседний контекстный сегмент"),
+            TranscriptSegment(start: 5.5, end: 8.0, text: "Ещё один контекстный сегмент"),
+            TranscriptSegment(start: 8.5, end: 11.0, text: "Подозрительный сегмент четыре"),
+        ], language: "ru")
+    }
+
+    /// Два ручных чанка (чанкер склеил бы их на маленьком тексте): [0,1] и [2,3],
+    /// подозрительные — 0 и 3; промпт чанка 2 отличаем по маркеру "[3]".
+    private func makeTwoChunks() -> [TranscriptCorrectionService.Chunk] {
+        [
+            TranscriptCorrectionService.Chunk(indices: [0, 1], suspicious: [0], chars: 30),
+            TranscriptCorrectionService.Chunk(indices: [2, 3], suspicious: [3], chars: 30),
+        ]
+    }
+
+    @Test("Все чанки отвечают — статус completed, правки всех чанков накоплены")
+    func testRunnerAllChunksOk() async {
+        let transcript = makeChunkyTranscript()
+        let outcome = await TranscriptCorrectionService.correctChunksWithRunner(
+            transcript,
+            chunks: makeTwoChunks(),
+            runner: { prompt in
+                if prompt.contains("[3]") {
+                    return [TranscriptCorrectionService.SegmentCorrection(id: 3, text: "Исправленный четвёртый сегмент")]
+                }
+                return [TranscriptCorrectionService.SegmentCorrection(id: 0, text: "Исправленный первый сегмент")]
+            })
+        #expect(outcome.status == .completed)
+        #expect(outcome.corrections == [
+            TranscriptCorrectionService.SegmentCorrection(id: 0, text: "Исправленный первый сегмент"),
+            TranscriptCorrectionService.SegmentCorrection(id: 3, text: "Исправленный четвёртый сегмент"),
+        ])
+    }
+
+    @Test("Раннер спит дольше таймаута на чанке 2 — timedOut, правки чанка 1 сохранены")
+    func testRunnerSleepsPastTimeout() async {
+        let transcript = makeChunkyTranscript()
+        let outcome = await TranscriptCorrectionService.correctChunksWithRunner(
+            transcript,
+            chunks: makeTwoChunks(),
+            runner: { prompt in
+                if prompt.contains("[3]") {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000) // 1s >> таймаута 0.1s
+                    return nil
+                }
+                return [TranscriptCorrectionService.SegmentCorrection(id: 0, text: "Исправленный первый сегмент")]
+            },
+            timeout: 0.1)
+        #expect(outcome.status == .timedOut)
+        #expect(outcome.corrections == [
+            TranscriptCorrectionService.SegmentCorrection(id: 0, text: "Исправленный первый сегмент"),
+        ])
+    }
+
+    @Test("Раннер возвращает nil на чанке 2 — failed с частичными правками чанка 1")
+    func testRunnerNilFailsWithPartialCorrections() async {
+        let transcript = makeChunkyTranscript()
+        let outcome = await TranscriptCorrectionService.correctChunksWithRunner(
+            transcript,
+            chunks: makeTwoChunks(),
+            runner: { prompt in
+                prompt.contains("[3]")
+                    ? nil
+                    : [TranscriptCorrectionService.SegmentCorrection(id: 0, text: "Исправленный первый сегмент")]
+            })
+        #expect(outcome.status == .failed)
+        #expect(outcome.corrections == [
+            TranscriptCorrectionService.SegmentCorrection(id: 0, text: "Исправленный первый сегмент"),
+        ])
+    }
+
+    @Test("Пустой список подозрительных сегментов — completed без правок и без вызовов раннера")
+    func testEmptySuspiciousListCompletesWithZeroChanges() async {
+        let transcript = makeChunkyTranscript()
+        let chunks = TranscriptCorrectionService.chunks(segments: transcript.segments, suspicious: [])
+        #expect(chunks.isEmpty)
+        let outcome = await TranscriptCorrectionService.correctChunksWithRunner(
+            transcript,
+            chunks: chunks,
+            runner: { _ in
+                Issue.record("Runner must not be called for an empty chunk list")
+                return nil
+            })
+        #expect(outcome.status == .completed)
+        #expect(outcome.corrections.isEmpty)
     }
 }

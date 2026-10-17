@@ -812,13 +812,44 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
             )
             let titleSize = CGSize(width: ceil(titleBounding.width) + 16.0, height: ceil(titleBounding.height) + 8.0)
 
+            // 3. Подзаголовок акта (tagline от AI-режиссёра): Russo One 15pt, белый 78%,
+            // разрядка 1.2, тень как у заголовка; вхождение между надстрочником и названием.
+            let taglineText = act.tagline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let taglineAttributed: NSAttributedString?
+            let taglineSize: CGSize
+            if taglineText.isEmpty {
+                taglineAttributed = nil
+                taglineSize = .zero
+            } else {
+                let taglineFont = SubtitleRenderer.resolveFont(name: "RussoOne-Regular", size: 15.0, fallback: .heavy)
+                let taglineAttrs: [NSAttributedString.Key: Any] = [
+                    .font: taglineFont,
+                    .foregroundColor: NSColor.white.withAlphaComponent(0.78),
+                    .paragraphStyle: paragraphCenter,
+                    .shadow: titleShadow,
+                    .kern: 1.2
+                ]
+                let attributed = NSAttributedString(string: taglineText, attributes: taglineAttrs)
+                let taglineBounding = attributed.boundingRect(
+                    with: CGSize(width: W * 0.85, height: 120.0),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading]
+                )
+                taglineAttributed = attributed
+                taglineSize = CGSize(width: ceil(taglineBounding.width) + 16.0, height: ceil(taglineBounding.height) + 8.0)
+            }
+
             // Контейнер без рамок и без плашек (чистая кино-типографика)
-            let containerW = max(partSize.width, titleSize.width) + 40.0
+            let containerW = max(partSize.width, max(titleSize.width, taglineSize.width)) + 40.0
             let lineWidth: CGFloat = 120.0
             let lineHeight: CGFloat = 2.5
             let spacingPartToTitle: CGFloat = 6.0
             let spacingTitleToLine: CGFloat = 12.0
-            let totalContentH = partSize.height + spacingPartToTitle + titleSize.height + spacingTitleToLine + lineHeight
+            // Tagline добавляет высоту своей строки + один дополнительный зазор до
+            // заголовка (зазор надстрочник→tagline переиспользует spacingPartToTitle);
+            // nil/пустой tagline → рендер байт-в-байт как раньше.
+            let spacingTaglineToTitle: CGFloat = 6.0
+            let taglineBlockH = (taglineAttributed == nil) ? 0.0 : taglineSize.height + spacingTaglineToTitle
+            let totalContentH = partSize.height + spacingPartToTitle + taglineBlockH + titleSize.height + spacingTitleToLine + lineHeight
 
             let containerX = (W - containerW) / 2.0
             let containerY = H * 0.77 // В верхней трети экрана
@@ -839,8 +870,22 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
             partLayer.contents = renderAttributedText(partAttributed, size: partSize)
             containerLayer.addSublayer(partLayer)
 
+            // Слой подзаголовка акта (tagline) — сразу под надстрочником части
+            if let taglineAttributed {
+                let taglineLayer = CALayer()
+                taglineLayer.frame = CGRect(
+                    x: (containerW - taglineSize.width) / 2.0,
+                    y: partLayer.frame.minY - spacingPartToTitle - taglineSize.height,
+                    width: taglineSize.width,
+                    height: taglineSize.height
+                )
+                taglineLayer.contentsScale = 2.0
+                taglineLayer.contents = renderAttributedText(taglineAttributed, size: taglineSize)
+                containerLayer.addSublayer(taglineLayer)
+            }
+
             // Слой названия главы
-            let titleLayerY = partLayer.frame.minY - spacingPartToTitle - titleSize.height
+            let titleLayerY = partLayer.frame.minY - spacingPartToTitle - taglineBlockH - titleSize.height
             let titleLayer = CALayer()
             titleLayer.frame = CGRect(
                 x: (containerW - titleSize.width) / 2.0,

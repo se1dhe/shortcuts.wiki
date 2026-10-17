@@ -45,6 +45,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         // Строгая изоляция временных окон и отслеживание использованных фрагментов для исключения дублей
         var usedRanges: [TimeSegment] = []
         var lastActEnd: Double = 0.0
+        // Скор лучшей сцены отбора здесь не используется — приёмник для inout-параметра скорера
+        var selectionScore: Double = 0.0
 
         // Для первого акта (Хук/Тезис) охватываем первую треть фильма (до 35%),
         // чтобы можно было гибко выбрать сильный эпизод как из пролога, так и из середины первой половины.
@@ -58,7 +60,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             concept: concept,
             actType: .hook,
             chainCeiling: chainCeiling,
-            cultMoments: cultMoments
+            cultMoments: cultMoments,
+            bestScore: &selectionScore
         )
         usedRanges.append(contentsOf: act1Segs)
         lastActEnd = act1Segs.map(\.end).max() ?? 0.0
@@ -75,7 +78,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             concept: concept,
             actType: .downfall,
             chainCeiling: chainCeiling,
-            cultMoments: cultMoments
+            cultMoments: cultMoments,
+            bestScore: &selectionScore
         )
         usedRanges.append(contentsOf: act2Segs)
         lastActEnd = act2Segs.map(\.end).max() ?? lastActEnd
@@ -92,7 +96,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             concept: concept,
             actType: .struggle,
             chainCeiling: chainCeiling,
-            cultMoments: cultMoments
+            cultMoments: cultMoments,
+            bestScore: &selectionScore
         )
         usedRanges.append(contentsOf: act3Segs)
         lastActEnd = act3Segs.map(\.end).max() ?? lastActEnd
@@ -101,14 +106,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         // в самый хвост акта 4 напрямую, минуя отбор по диалоговой плотности — там нет
         // диалогов для скоринга. Бюджет акта уменьшаем ЗАРАНЕЕ, чтобы суммарный
         // хронометраж не перелетал целевой.
-        let terminalCandidates: [(range: TimeSegment, clip: TimeSegment)] = cultMoments
-            .filter { $0.matchedByPosition }
-            .compactMap { moment -> (range: TimeSegment, clip: TimeSegment)? in
-                guard let matched = moment.matchedRange else { return nil }
-                guard let clip = Self.terminalClip(for: matched) else { return nil }
-                return (range: TimeSegment(start: matched.start, end: matched.end), clip: clip)
-            }
-            .sorted { $0.clip.start < $1.clip.start }
+        let terminalCandidates = Self.terminalCandidates(from: cultMoments)
         let terminalClipTotal = terminalCandidates.reduce(0.0) { $0 + $1.clip.duration }
         let act4Budget = max(30.0, durAct4 - terminalClipTotal)
 
@@ -124,7 +122,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             concept: concept,
             actType: .catharsis,
             chainCeiling: chainCeiling,
-            cultMoments: cultMoments
+            cultMoments: cultMoments,
+            bestScore: &selectionScore
         )
         usedRanges.append(contentsOf: act4Segs)
 
@@ -140,7 +139,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             usedRanges.append(candidate.clip)
         }
 
-        let descriptors = resolvedActDescriptors(llmActs: llmActs, concept: concept, movieTitle: movieTitle)
+        let descriptors = Self.resolveActDescriptors(llmActs: llmActs, concept: concept, movieTitle: movieTitle)
 
         let acts = [
             LongformAct(
@@ -179,13 +178,108 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         )
     }
 
+    // MARK: - Публичная механика AI-режиссёра эссе
+
+    /// Меню кандидатов-сцен окна акта: лучшие непересекающиеся окна скорера.
+    /// Каждая выбранная сцена уходит в локальную копию usedRanges — следующая
+    /// итерация её исключает (буфер 25с зашит в скорер). Стоп по пустому
+    /// результату, слишком короткой сцене (<10с) или исчерпании maxCandidates.
+    public func candidateSceneMenu(
+        from segments: [TranscriptSegment],
+        in window: ClosedRange<Double>,
+        minStartTime: Double,
+        usedRanges: [TimeSegment],
+        sceneTargetDuration: Double,
+        concept: ThematicConcept,
+        actType: LongformActType,
+        cultMoments: [CultMoment],
+        maxCandidates: Int = 20
+    ) -> [SceneCandidate] {
+        var menu: [SceneCandidate] = []
+        var consumedRanges = usedRanges
+        for index in 0..<max(0, maxCandidates) {
+            var sceneScore: Double = 0.0
+            let picked = selectCohesiveSegments(
+                from: segments,
+                in: window,
+                minStartTime: minStartTime,
+                usedRanges: consumedRanges,
+                targetDuration: sceneTargetDuration,
+                concept: concept,
+                actType: actType,
+                allowChaining: false,
+                chainCeiling: .infinity,
+                minRangeDuration: 12.0,
+                cultMoments: cultMoments,
+                bestScore: &sceneScore
+            )
+            guard let scene = picked.first, scene.duration >= 10.0 else { break }
+            menu.append(SceneCandidate.make(
+                id: index + 1,
+                range: scene,
+                in: segments,
+                cultMoments: cultMoments,
+                score: sceneScore,
+                isCultExpansion: false
+            ))
+            consumedRanges.append(scene)
+        }
+        return menu
+    }
+
+    /// Эвристический результат одного акта (существующее поведение с цепочкой) —
+    /// фолбэк акта для EssayDirectorService, когда LLM-композиция не дала сцен.
+    /// Форма вызова повторяет per-act вызов из buildArc.
+    public func heuristicActSegments(
+        from segments: [TranscriptSegment],
+        in window: ClosedRange<Double>,
+        minStartTime: Double,
+        usedRanges: [TimeSegment],
+        targetDuration: Double,
+        concept: ThematicConcept,
+        actType: LongformActType,
+        chainCeiling: Double,
+        cultMoments: [CultMoment]
+    ) -> [TimeSegment] {
+        var sceneScore: Double = 0.0
+        return selectCohesiveSegments(
+            from: segments,
+            in: window,
+            minStartTime: minStartTime,
+            usedRanges: usedRanges,
+            targetDuration: targetDuration,
+            concept: concept,
+            actType: actType,
+            allowChaining: true,
+            chainCeiling: chainCeiling,
+            cultMoments: cultMoments,
+            bestScore: &sceneScore
+        )
+    }
+
+    /// Терминальные безмолвные культовые клипы (якорь по позиции): последние ≤50с
+    /// диапазона момента, но не короче 20с, в хронологическом порядке.
+    /// buildArc использует этот же метод — поведение идентично прежнему inline-коду.
+    public static func terminalCandidates(from cultMoments: [CultMoment]) -> [(range: TimeSegment, clip: TimeSegment)] {
+        cultMoments
+            .filter { $0.matchedByPosition }
+            .compactMap { moment -> (range: TimeSegment, clip: TimeSegment)? in
+                guard let matched = moment.matchedRange else { return nil }
+                guard let clip = Self.terminalClip(for: matched) else { return nil }
+                return (range: TimeSegment(start: matched.start, end: matched.end), clip: clip)
+            }
+            .sorted { $0.clip.start < $1.clip.start }
+    }
+
     private func overlapsAny(range: TimeSegment, in used: [TimeSegment], safetyBuffer: Double = 25.0) -> Bool {
         used.contains { existing in
             max(existing.start - safetyBuffer, range.start) < min(existing.end + safetyBuffer, range.end)
         }
     }
 
-    /// Выбирает диалоговый фрагмент, семантически соответствующий концепту и драматургии акта
+    /// Выбирает диалоговый фрагмент, семантически соответствующий концепту и драматургии акта.
+    /// `bestScore` (inout) возвращает скор лучшей выбранной сцены наружу — хранимого
+    /// mutable-состояния под это в классе сознательно нет.
     private func selectCohesiveSegments(
         from allSegments: [TranscriptSegment],
         in window: ClosedRange<Double>,
@@ -197,7 +291,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         allowChaining: Bool = true,
         chainCeiling: Double = .infinity,
         minRangeDuration: Double? = nil,
-        cultMoments: [CultMoment] = []
+        cultMoments: [CultMoment] = [],
+        bestScore: inout Double
     ) -> [TimeSegment] {
         // Калибровка против существующего множителя ×50 тематических очков:
         // полное перекрытие окна подтверждённым моментом ≈ 1.2 тематического слова
@@ -223,7 +318,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
 
         var bestStartIdx = -1
         var bestLength = 0
-        var bestScore: Double = -Double.greatestFiniteMagnitude
+        bestScore = -Double.greatestFiniteMagnitude
 
         for i in 0..<candidates.count {
             var currDur = 0.0
@@ -579,6 +674,9 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                     continue
                 }
 
+                // Отдельный приёмник скора: скор внешней (лучшей) сцены акта
+                // не должен затираться скором сцены-добавки цепочки
+                var chainedSceneScore: Double = 0.0
                 let additionalSegments = selectCohesiveSegments(
                     from: allSegments,
                     in: chainLower ... chainUpper,
@@ -590,7 +688,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                     allowChaining: false,
                     chainCeiling: chainCeiling,
                     minRangeDuration: minChainSceneDuration,
-                    cultMoments: cultMoments
+                    cultMoments: cultMoments,
+                    bestScore: &chainedSceneScore
                 )
                 guard let next = additionalSegments.first, next.duration >= minChainSceneDuration, !overlapsAny(range: next, in: extendedUsed) else {
                     break
@@ -735,8 +834,9 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
     }
 
     /// Отдаёт предпочтение LLM-названиям актов, если они валидны (4 акта в каноническом порядке с непустыми названиями),
-    /// иначе использует адаптивные шаблонные дескрипторы (фолбэк при недоступности LLM)
-    private func resolvedActDescriptors(
+    /// иначе использует адаптивные шаблонные дескрипторы (фолбэк при недоступности LLM).
+    /// Публично для EssayDirectorService; buildArc собирает арку через этот же метод.
+    public static func resolveActDescriptors(
         llmActs: [LongformActDescriptor]?,
         concept: ThematicConcept,
         movieTitle: String
@@ -747,7 +847,9 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
            llmActs.allSatisfy({ !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
             return llmActs.map { (title: $0.title, beat: $0.beat) }
         }
-        return adaptiveActDescriptors(for: concept, movieTitle: movieTitle)
+        // Адаптивный фолбэк намеренно остаётся нетронутым приватным instance-методом:
+        // класс не имеет хранимого состояния, временный инстанс безвреден
+        return LongformNarrativeDirector().adaptiveActDescriptors(for: concept, movieTitle: movieTitle)
     }
 
     /// Адаптивные драматургические названия и задачи актов под тему и конкретный фильм в стиле @prrodan
@@ -875,7 +977,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         let durAct3 = targetDuration * 0.35
         let durAct4 = targetDuration * 0.20
 
-        let descriptors = resolvedActDescriptors(llmActs: llmActs, concept: concept, movieTitle: movieTitle)
+        let descriptors = Self.resolveActDescriptors(llmActs: llmActs, concept: concept, movieTitle: movieTitle)
 
         var currentStart = 0.0
         let act1 = LongformAct(

@@ -46,6 +46,13 @@ struct FilmProject: Identifiable, Codable, Sendable {
     /// не нашлось) — мгновенный старт не повторяет проход зря. nil у старых JSON.
     var transcriptCorrected: Bool?
 
+    /// Бит-карта фильма от LLM (драматургия для AI-режиссёра); nil у старых JSON
+    var filmBeatMap: FilmBeatMap?
+    /// Оценка целостности эссе ревью-проходом LLM (0-10)
+    var essayReviewRating: Double?
+    /// Краткое обоснование ревью (≤ 500 символов)
+    var essayReviewNotes: String?
+
     /// Результат сборки 16:9 эссе (файл, таймлайн, метаданные YouTube) - сессионный объект в памяти
     var longformResult: LongformBuildResult?
 
@@ -73,6 +80,9 @@ struct FilmProject: Identifiable, Codable, Sendable {
         cultMoments: [CultMoment]? = nil,
         correctionGlossary: CorrectionGlossary? = nil,
         transcriptCorrected: Bool? = nil,
+        filmBeatMap: FilmBeatMap? = nil,
+        essayReviewRating: Double? = nil,
+        essayReviewNotes: String? = nil,
         longformResult: LongformBuildResult? = nil,
         candidates: [ClipCandidate] = [],
         createdAt: Date = Date(),
@@ -95,6 +105,9 @@ struct FilmProject: Identifiable, Codable, Sendable {
         self.cultMoments = cultMoments
         self.correctionGlossary = correctionGlossary
         self.transcriptCorrected = transcriptCorrected
+        self.filmBeatMap = filmBeatMap
+        self.essayReviewRating = essayReviewRating
+        self.essayReviewNotes = essayReviewNotes
         self.longformResult = longformResult
         self.candidates = candidates
         self.createdAt = createdAt
@@ -105,6 +118,7 @@ struct FilmProject: Identifiable, Codable, Sendable {
         case id, sourceMovieURL, movieFileName, movieTitle, movieYear, durationSeconds, fileSizeBytes
         case tmdbMetadata, transcript, scenes, discoveredConcepts, thematicAnalysis, selectedConcept
         case filmDossier, cultMoments, correctionGlossary, transcriptCorrected
+        case filmBeatMap, essayReviewRating, essayReviewNotes
         case longformResult, candidates, createdAt, updatedAt
     }
 
@@ -127,6 +141,9 @@ struct FilmProject: Identifiable, Codable, Sendable {
         cultMoments = try container.decodeIfPresent([CultMoment].self, forKey: .cultMoments)
         correctionGlossary = try container.decodeIfPresent(CorrectionGlossary.self, forKey: .correctionGlossary)
         transcriptCorrected = try container.decodeIfPresent(Bool.self, forKey: .transcriptCorrected)
+        filmBeatMap = try container.decodeIfPresent(FilmBeatMap.self, forKey: .filmBeatMap)
+        essayReviewRating = try container.decodeIfPresent(Double.self, forKey: .essayReviewRating)
+        essayReviewNotes = try container.decodeIfPresent(String.self, forKey: .essayReviewNotes)
         candidates = try container.decode([ClipCandidate].self, forKey: .candidates)
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
@@ -152,6 +169,9 @@ struct FilmProject: Identifiable, Codable, Sendable {
         try container.encodeIfPresent(cultMoments, forKey: .cultMoments)
         try container.encodeIfPresent(correctionGlossary, forKey: .correctionGlossary)
         try container.encodeIfPresent(transcriptCorrected, forKey: .transcriptCorrected)
+        try container.encodeIfPresent(filmBeatMap, forKey: .filmBeatMap)
+        try container.encodeIfPresent(essayReviewRating, forKey: .essayReviewRating)
+        try container.encodeIfPresent(essayReviewNotes, forKey: .essayReviewNotes)
         try container.encodeIfPresent(longformResult, forKey: .longformResult)
         try container.encode(candidates, forKey: .candidates)
         try container.encode(createdAt, forKey: .createdAt)

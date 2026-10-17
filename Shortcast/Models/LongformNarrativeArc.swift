@@ -23,6 +23,8 @@ struct LongformAct: Codable, Identifiable, Equatable, Sendable {
     var type: LongformActType
     var title: String
     var dramaticBeat: String
+    /// Подзаголовок акта от LLM-композиции (третья строка карточки перехода); nil у легаси арок
+    var tagline: String? = nil
     var segments: [TimeSegment]
 
     var duration: Double {

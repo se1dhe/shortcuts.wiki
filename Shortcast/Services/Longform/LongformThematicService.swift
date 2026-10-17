@@ -36,6 +36,7 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
         2. Сформулируй глубокий драматургический разбор сценария (aiReasoning): объясни автору эссе, почему именно эта тема является скрытым двигателем сюжета, как она раскрывается в поступках героев и почему зритель будет поражен этим смыслом.
         3. Предложи хлесткий слоган (tagline, 1 предложение), философский тезис о цене выбора/успеха (philosophicalPremise) и вирусный YouTube-заголовок (suggestedTitle) — хук-интригу от 2-го лица, ОБЯЗАТЕЛЬНО с названием фильма «\(movieTitle)», НЕ длиннее 100 символов, строго в формате «Хук | «Фильм»».
         4. Предложи от 3 до 5 альтернативных граней фильма (alternativeConcepts), если автор захочет смонтировать ролик с другим смысловым акцентом.
+        5. Не выдумывай имена, события и цитаты: используй ТОЛЬКО имена и факты из среза диалогов и справки о фильме.
 
         ФОРМАТ ВЫВОДА:
         Ответь СТРОГО валидным JSON-объектом без лишних предисловий и комментариев:
@@ -69,6 +70,40 @@ final class LongformThematicService: ThematicConceptDiscovering, Sendable {
     static func stratifiedThematicSample(from transcript: Transcript, targetSegmentsCount: Int = 0) -> String {
         let segments = transcript.segments.filter { seg in
             !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !segments.isEmpty else { return "" }
+
+        var lines: [String] = []
+        var sceneStart = segments[0].start
+        var sceneEnd = segments[0].end
+        var sceneText = segments[0].text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        for seg in segments.dropFirst() {
+            let text = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let gap = seg.start - sceneEnd
+            if gap < 0.8 {
+                sceneText += " " + text
+                sceneEnd = seg.end
+            } else {
+                lines.append(formatCompressedLine(start: sceneStart, text: sceneText))
+                sceneStart = seg.start
+                sceneEnd = seg.end
+                sceneText = text
+            }
+        }
+        lines.append(formatCompressedLine(start: sceneStart, text: sceneText))
+
+        return lines.joined(separator: "\n")
+    }
+
+    /// Оконная версия того же среза (для контекста окна акта в AI-режиссёре): фильтр
+    /// сегментов, пересекающих окно, затем тот же мердж реплик с паузой < 0.8с.
+    /// Прореживание до символьного бюджета — задача вызывающего кода (line-stride).
+    static func stratifiedThematicSample(from transcript: Transcript, in window: ClosedRange<Double>) -> String {
+        let segments = transcript.segments.filter { seg in
+            !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && seg.end > window.lowerBound
+                && seg.start < window.upperBound
         }
         guard !segments.isEmpty else { return "" }
 
