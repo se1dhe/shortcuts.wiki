@@ -357,7 +357,12 @@ final class WorkspaceModel {
         // Загружаем или создаем постоянный проект фильма (SOLID: Single Responsibility)
         if let existingProject = try? await filmProjectService.loadProject(for: sandboxFriendlyURL) {
             self.currentProject = existingProject
-            if let t = existingProject.transcript { self.storedTranscript = t }
+            if let t = existingProject.transcript {
+                self.storedTranscript = t
+                // Одна диагностика качества загруженного транскрипта: покрытие речью и
+                // длина кью видны в Console.app без перепрогона Whisper.
+                Self.log("транскрипт загружен: \(TranscriptMetrics.summary(of: t, filmDuration: newJob.durationSeconds).logLine)")
+            }
 
             // Проверяем сохраненные метаданные фильма на предмет старых галлюцинаций LLM
             let fileQuery = MovieMetadataService.parseCandidate(originalBaseName)
@@ -453,14 +458,16 @@ final class WorkspaceModel {
     /// (чужеродный алфавит, титры-водяные знаки, неверная метка языка). Пары правок копятся
     /// в глоссарии проекта, сайдкар SRT перезаписывается, проект сохраняется. Без модели или
     /// при любом сбое возвращает санитизированный транскрипт — тихая деградация.
+    /// `languageHint` — язык из настроек, переданный санитайзеру: он фиксирует метку языка.
     private func correctedTranscriptIfPossible(
         _ transcript: Transcript,
         videoURL: URL,
         identity: MovieIdentity?,
-        modelManager: ModelManager
+        modelManager: ModelManager,
+        languageHint: String = ""
     ) async -> Transcript {
         // 0. Санитайзер до любых потребителей транскрипта
-        let input = await sanitizeTranscriptIfNeeded(transcript, videoURL: videoURL)
+        let input = await sanitizeTranscriptIfNeeded(transcript, videoURL: videoURL, languageHint: languageHint)
 
         guard !input.segments.isEmpty,
               let container = modelManager.momentFinder.modelContainer else {
@@ -527,12 +534,25 @@ final class WorkspaceModel {
     }
 
     /// Санитайзер транскрипта для всех пайплайнов: выбрасывает сегменты чужеродного
-    /// алфавита (галлюцинации Whisper, титры) и водяные знаки, чинит неверную метку
-    /// языка. При изменениях обновляет кэш и проект, перезаписывает SRT-сайдкар,
-    /// сохраняет проект и пишет счётчики в лог; без изменений возвращает вход нетронутым.
-    private func sanitizeTranscriptIfNeeded(_ transcript: Transcript, videoURL: URL) async -> Transcript {
-        let outcome = TranscriptSanitizer.sanitize(transcript)
-        guard outcome.dropped > 0 || outcome.relabeledLanguage else {
+    /// алфавита (галлюцинации Whisper, титры) и водяные знаки, чинит неверную метку языка
+    /// и нормализует тайминги кью (обрезает по чернилам слов, режет длинные, склеивает
+    /// DTW-артефакты, убирает наложения).
+    /// При изменениях обновляет кэш и проект, перезаписывает сайдкары SRT+JSON, сохраняет
+    /// проект и пишет ровно одну `.notice` с числами каждого выбрасывающего правила
+    /// (водяные знаки / чужой алфавит / списки имён / повторы) и разбивкой ремонта таймингов —
+    /// иначе новое правило, сработавшее мимо цели, съело бы живые реплики незаметно.
+    /// `languageHint` — язык из настроек: он фиксирует метку, автоопределение по тексту её
+    /// не перекрашивает (расхождение только видно в логе).
+    /// Без изменений возвращает вход нетронутым. Именно здесь
+    /// починенный транскрипт возвращается в проект, поэтому уже снятый фильм лечится без
+    /// 74-минутного перепрогона Whisper.
+    private func sanitizeTranscriptIfNeeded(
+        _ transcript: Transcript,
+        videoURL: URL,
+        languageHint: String = ""
+    ) async -> Transcript {
+        let outcome = TranscriptSanitizer.sanitize(transcript, languageHint: languageHint)
+        guard outcome.dropped > 0 || outcome.relabeledLanguage || !outcome.repairs.isEmpty else {
             return transcript
         }
         let clean = outcome.transcript
@@ -542,7 +562,7 @@ final class WorkspaceModel {
         if let project = self.currentProject {
             try? await filmProjectService.saveProject(project)
         }
-        Self.log("transcript sanitized: \(outcome.dropped) segment(s) dropped, relabeled language: \(outcome.relabeledLanguage)")
+        Self.log("транскрипт вычищен: сегментов \(transcript.segments.count)→\(clean.segments.count), выброшено \(outcome.dropped) (\(outcome.drops.logLine)), ремонт кью \(outcome.repairs.total) (\(outcome.repairs.logLine)), метка языка исправлена: \(outcome.relabeledLanguage), расхождение языка: \(outcome.languageConflict ?? "нет")")
         return clean
     }
 
@@ -562,7 +582,8 @@ final class WorkspaceModel {
                     cached,
                     videoURL: videoURL,
                     identity: self.detectedMovie ?? self.currentProject?.tmdbMetadata,
-                    modelManager: modelManager)
+                    modelManager: modelManager,
+                    languageHint: settings.languageOverride)
                 // Фильм не сменился за время прохода — применяем результат
                 if self.job?.url == videoURL {
                     self.storedTranscript = corrected
@@ -640,7 +661,10 @@ final class WorkspaceModel {
            let cachedTranscript = self.storedTranscript ?? self.currentProject?.transcript {
             // a. Синхронная чистка кэша (быстрая, без LLM и сети): чужеродный алфавит,
             //    титры-водяные знаки, неверная метка языка — до показа экрана выбора темы
-            self.storedTranscript = await sanitizeTranscriptIfNeeded(cachedTranscript, videoURL: newJob.url)
+            self.storedTranscript = await sanitizeTranscriptIfNeeded(
+                cachedTranscript,
+                videoURL: newJob.url,
+                languageHint: settings.languageOverride)
             self.thematicAnalysis = existingAnalysis
             self.thematicReasoning = existingAnalysis.aiReasoning
             self.discoveredConcepts = existingAnalysis.allConcepts
@@ -717,7 +741,8 @@ final class WorkspaceModel {
 
             // 2.1. Локальная LLM-правка подозрительных сегментов ДО любых потребителей транскрипта
             let transcript = await correctedTranscriptIfPossible(
-                rawTranscript, videoURL: newJob.url, identity: movie, modelManager: modelManager)
+                rawTranscript, videoURL: newJob.url, identity: movie, modelManager: modelManager,
+                languageHint: settings.languageOverride)
             self.storedTranscript = transcript
             self.currentProject?.transcript = transcript
             if !usedCachedTranscript || rawTranscript != transcript,
@@ -1432,7 +1457,8 @@ final class WorkspaceModel {
                         initialPrompt: Self.whisperInitialPrompt(for: identity))
                     // LLM-правка подозрительных сегментов до создания клипа и подписей
                     transcript = await correctedTranscriptIfPossible(
-                        rawTranscript, videoURL: job.url, identity: identity, modelManager: modelManager)
+                        rawTranscript, videoURL: job.url, identity: identity, modelManager: modelManager,
+                        languageHint: settings.languageOverride)
                 } else {
                     transcript = nil
                 }
@@ -1594,7 +1620,8 @@ final class WorkspaceModel {
             let transcript: Transcript
             if let cached = self.storedTranscript ?? self.currentProject?.transcript {
                 // Санитайзер и для кэша: legacy-проекты могли сохраниться до появления чистки
-                transcript = await sanitizeTranscriptIfNeeded(cached, videoURL: job.url)
+                transcript = await sanitizeTranscriptIfNeeded(
+                    cached, videoURL: job.url, languageHint: settings.languageOverride)
                 self.storedTranscript = transcript
                 Self.log("Using cached transcript for shorts: \(transcript.segments.count) segments")
             } else {
@@ -1611,7 +1638,8 @@ final class WorkspaceModel {
                     }
                 // LLM-правка подозрительных сегментов до кэширования и поиска моментов
                 transcript = await correctedTranscriptIfPossible(
-                    rawTranscript, videoURL: job.url, identity: movie, modelManager: modelManager)
+                    rawTranscript, videoURL: job.url, identity: movie, modelManager: modelManager,
+                    languageHint: settings.languageOverride)
                 self.storedTranscript = transcript
                 self.currentProject?.transcript = transcript
                 if let project = self.currentProject {

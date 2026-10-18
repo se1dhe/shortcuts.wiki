@@ -15,11 +15,34 @@ import QuartzCore
 ///    - Плавное появление (fade-in 0.10с) и мягкое затухание (fade-out 0.10с) по таймкодам реплик
 ///    - Фирменный акцент Shortcast: золото (#FFE45C / #F5D020), шрифт Russo One 26pt,
 ///      четкая обводка (-3.2) и кино-тень
-/// 3. Вступительный подзаголовок темы (Intro Hook, 0.0с – 4.5с):
-///    - Золотая линия и философский слоган под центральным словом, плавно затухающие к 4.5с
-/// 4. Маркеры драматургических актов (Act Chapter Cards):
-///    - Стильные бейджи смены актов («АКТ II • БОРЬБА», «АКТ III • КУЛЬМИНАЦИЯ») в верхнем углу
+/// 3. Вступительная карточка (Intro Hook, 0.0с – 4.5с):
+///    - Золотая линия и короткий философский ТЕЗИС эссе, плавно затухающие к 4.5с.
+///      Никаких кавычек и атрибуции фильма: дословная «цитата» на экране врёт зрителю,
+///      если её нельзя услышать в фильме (arc.introQuote живёт только в описании YouTube)
+/// 4. Субтитры разбиваются по ПОСЛОВНЫМ таймингам транскрипта (`TimedSubtitlePhrase.words`),
+///    а не по числу символов, и последний чанк всегда доводится до `phrase.end` —
+///    хвост реплики не имеет права пропадать из кадра
+///
+/// Карточки смены драматургических актов («— ЧАСТЬ II —» + название + таглайн) с экрана
+/// УДАЛЕНЫ (вердикт зрителя: вёрстка резала текст посреди слова). `acts` и `actStartTimes`
+/// остались в сигнатуре: их читают модель арки, редактор актов и метаданные —
+/// в кадр они больше не выводятся.
 final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendable {
+
+    /// Экранная порция субтитра: не больше слов и не больше символов (кино-ритм Shortcast)
+    static let wordChunkMaxWords = 4
+    static let wordChunkMaxChars = 34
+    /// Потолок длительности одной порции — то же число, что чинит кью в транскрипте
+    /// (`TranscriptMetrics.maxCueSeconds`), второй копии числа в проекте нет
+    static let maxScreenCueSeconds = TranscriptMetrics.maxCueSeconds
+    /// Фраза держится на экране столько после конца последнего слова
+    static let wordChunkTailHold: Double = 0.15
+    /// Нижний пол длительности экранной порции: короче — зритель не успевает дочитать
+    static let minScreenPhraseSeconds: Double = 0.35
+    /// Интро-заставка держит кадр до этой отметки: субтитры внутри неё не сжигаем,
+    /// а реплику, начавшуюся до неё, включаем сразу после
+    static let introCutoffSeconds: Double = 4.5
+    static let introResumeSeconds: Double = 4.55
 
     private let appearance: SubtitleAppearance
 
@@ -46,6 +69,9 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         )
     }
 
+    /// `movieTitle` — общий контракт оверлея (превью, манифест, 13 потребителей ниже по стеку):
+    /// в кадр он больше не выводится, атрибуция «— из фильма „…"» ушла вместе с кавычками.
+    /// Единственная строка интро-карточки — `introThesis` (см. `resolveIntroLine`).
     func makeOverlayLayer(
         renderSize: CGSize,
         concept: ThematicConcept,
@@ -54,7 +80,7 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         actStartTimes: [Double] = [],
         totalDuration: Double = 0.0,
         movieTitle: String,
-        introQuote: String? = nil
+        introThesis: String? = nil
     ) async -> CALayer {
         let rootLayer = CALayer()
         rootLayer.frame = CGRect(origin: .zero, size: renderSize)
@@ -80,14 +106,13 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         )
         rootLayer.addSublayer(subtitlePhrasesLayer)
 
-        // 3. Вступительная золотая линия и подтверждённая реплика фильма (0.0с – 4.2с)
+        // 3. Вступительная золотая линия и философский тезис эссе (0.0с – 4.2с)
         let introTaglineLayer = buildIntroTaglineLayer(
             renderSize: renderSize,
             concept: concept,
             conceptY: conceptY,
             totalDuration: calculatedTotalDuration,
-            movieTitle: movieTitle,
-            introQuote: introQuote
+            introThesis: introThesis
         )
         rootLayer.addSublayer(introTaglineLayer)
 
@@ -108,15 +133,9 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         )
         rootLayer.addSublayer(watermarkLayer)
 
-        // 6. Элегантные экранные карточки смены акта (Act Transition Cards)
-        let actCardsLayer = buildActTransitionCardsLayer(
-            renderSize: renderSize,
-            concept: concept,
-            acts: acts,
-            actStartTimes: actStartTimes,
-            totalDuration: calculatedTotalDuration
-        )
-        rootLayer.addSublayer(actCardsLayer)
+        // Карточки смены актов (бывшие Act Transition Cards) в кадр не выводятся:
+        // «— ЧАСТЬ N —» с названием и таглайном резало посреди слова — вердикт зрителя.
+        // `acts`/`actStartTimes` сохранены в сигнатуре ради модели, редактора и метаданных.
 
         return rootLayer
     }
@@ -225,52 +244,178 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         return resultLines
     }
 
-    private func chunkTimedPhrases(_ phrases: [TimedSubtitlePhrase]) -> [TimedSubtitlePhrase] {
+    /// Разбивка реплик на экранные порции.
+    ///
+    /// При пословных таймингах (живой Whisper-кеш: все 365 сегментов несут `words`) группы по
+    /// `wordChunkMaxWords` слов / `wordChunkMaxChars` символов берут `start` ПЕРВОГО СЛОВА и
+    /// `end` ПОСЛЕДНЕГО слова + `wordChunkTailHold`, а последний чанк всегда заканчивается ровно
+    /// на `phrase.end` — хвост фразы физически не может потеряться. Прошлый алгоритм деллил
+    /// длительность по доле СИМВОЛОВ и выбрасывал чанк, не влезший в окно: кью гуляли от 0.02 с
+    /// до 27.68 с и разъезжались с голосом.
+    ///
+    /// Символьная ветка осталась только фолбэком для SRT/VTT-сайдкаров без слов.
+    /// Чистая `static` — тестируется без CALayer.
+    static func chunkTimedPhrases(_ phrases: [TimedSubtitlePhrase]) -> [TimedSubtitlePhrase] {
         var result: [TimedSubtitlePhrase] = []
         for phrase in phrases {
             let clean = phrase.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty, phrase.end > phrase.start else { continue }
-            let words = clean.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            if words.count <= 5 && clean.count <= 38 {
-                result.append(phrase)
-                continue
-            }
-
-            // Разбиваем длинную фразу на ритмичные порции по 3-5 слов (кино-ритм)
-            var chunks: [[String]] = []
-            var currentChunk: [String] = []
-            var currentLen = 0
-
-            for word in words {
-                if !currentChunk.isEmpty && (currentChunk.count >= 4 || currentLen + word.count + 1 > 34) {
-                    chunks.append(currentChunk)
-                    currentChunk = [word]
-                    currentLen = word.count
-                } else {
-                    currentChunk.append(word)
-                    currentLen += word.count + 1
-                }
-            }
-            if !currentChunk.isEmpty {
-                chunks.append(currentChunk)
-            }
-
-            let totalChars = max(1, clean.count)
-            let totalDur = phrase.end - phrase.start
-            var runningTime = phrase.start
-
-            for chunk in chunks {
-                let chunkText = chunk.joined(separator: " ")
-                let chunkFraction = Double(chunkText.count) / Double(totalChars)
-                let chunkDur = max(0.45, totalDur * chunkFraction)
-                let chunkEnd = min(phrase.end, runningTime + chunkDur)
-                if chunkEnd > runningTime {
-                    result.append(TimedSubtitlePhrase(start: runningTime, end: chunkEnd, text: chunkText))
-                }
-                runningTime = chunkEnd
+            if !phrase.words.isEmpty {
+                result.append(contentsOf: wordChunkedPhrases(phrase, text: clean))
+            } else {
+                result.append(contentsOf: characterChunkedPhrases(phrase, text: clean))
             }
         }
         return result
+    }
+
+    /// Единый ритм экранной порции для обеих веток: не больше `wordChunkMaxWords` слов и не
+    /// больше `wordChunkMaxChars` символов, границы — по слову, а не по букве. Общей группировка
+    /// стала потому, что ветки имели по копии правила и разъехались: символьная держала
+    /// собственный fast-path «5 слов / 38 символов», и одна и та же реплика получала разный
+    /// кино-ритм в зависимости от наличия пословных таймингов.
+    private static func groupChunks<T>(_ items: [T], textOf: (T) -> String) -> [[T]] {
+        var groups: [[T]] = []
+        var current: [T] = []
+        var chars = 0
+        for item in items {
+            let word = textOf(item)
+            guard !word.isEmpty else { continue }
+            let added = current.isEmpty ? word.count : word.count + 1
+            if !current.isEmpty, current.count >= wordChunkMaxWords || chars + added > wordChunkMaxChars {
+                groups.append(current)
+                current = [item]
+                chars = word.count
+            } else {
+                current.append(item)
+                chars += added
+            }
+        }
+        if !current.isEmpty { groups.append(current) }
+        return groups
+    }
+
+    /// Порции по словам: тайминг группы слов = старт её первого слова и конец её последнего
+    /// слова с полкой. Порции не перекрываются (следующая начинается не раньше конца
+    /// предыдущей), а последняя закрывает фразу до `phrase.end`.
+    static func wordChunkedPhrases(_ phrase: TimedSubtitlePhrase, text parentText: String) -> [TimedSubtitlePhrase] {
+        let tokens = phrase.words.sorted { $0.start < $1.start }
+        let groups = groupChunks(tokens, textOf: { $0.word.trimmed })
+        guard !groups.isEmpty else { return [] }
+
+        var result: [TimedSubtitlePhrase] = []
+        var cursor = phrase.start
+        for (index, group) in groups.enumerated() {
+            guard let first = group.first, let last = group.last else { continue }
+            let isLast = index == groups.count - 1
+            let text = TimedSubtitlePhrase.displayText(of: group, parent: parentText)
+            guard !text.isEmpty else { continue }
+
+            let start = min(max(first.start, cursor), phrase.end)
+            var end = isLast ? phrase.end : min(last.end + wordChunkTailHold, phrase.end)
+            if !isLast, let nextFirst = groups[index + 1].first {
+                // полка не имеет права залезть на следующую порцию
+                end = min(end, max(nextFirst.start, start))
+            }
+            if end <= start {
+                // DTW-схлопнутые слова (несколько токенов в одну точку): оставляем читаемый минимум
+                end = min(start + minScreenPhraseSeconds, phrase.end)
+            }
+            guard end > start else { continue }
+            cursor = end
+            result.append(TimedSubtitlePhrase(start: start, end: end, text: text, words: group))
+        }
+        return result
+    }
+
+    /// Фолбэк для транскрипта БЕЗ пословных таймингов: длительность делится по доле символов,
+    /// но границы считаются кумулятивно и последняя порция закрывает фразу целиком —
+    /// потеря хвоста из этой ветки тоже убрана.
+    static func characterChunkedPhrases(_ phrase: TimedSubtitlePhrase, text clean: String) -> [TimedSubtitlePhrase] {
+        let words = clean.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let groups = groupChunks(words, textOf: { $0 })
+        guard !groups.isEmpty else { return [] }
+
+        let totalDur = phrase.end - phrase.start
+        let shares = groups.map { Double(max(1, $0.joined(separator: " ").count)) }
+        let totalShare = max(1.0, shares.reduce(0.0, +))
+
+        var result: [TimedSubtitlePhrase] = []
+        var cursor = phrase.start
+        var consumedShare = 0.0
+        for (index, group) in groups.enumerated() {
+            let isLast = index == groups.count - 1
+            consumedShare += shares[index]
+            let computedEnd = isLast
+                ? phrase.end
+                : min(phrase.end, phrase.start + totalDur * (consumedShare / totalShare))
+            let end = max(computedEnd, cursor)
+            guard end > cursor else { continue }
+            result.append(contentsOf: cueCeilingSplit(group, from: cursor, to: end))
+            cursor = end
+        }
+        return result
+    }
+
+    /// Дробит порцию, длиннее `maxScreenCueSeconds`: у символьной ветки нет пословных
+    /// таймингов, поэтому делить нечем, кроме как по доле символов. Без этого длинная
+    /// SRT-реплика (в живом сайдкаре бывают окна по 27 с) висела на экране одним кью.
+    /// Границы кусков смежные, последний закрывает интервал ровно до `end`, слова
+    /// остаются дословными.
+    private static func cueCeilingSplit(_ group: [String], from start: Double, to end: Double)
+        -> [TimedSubtitlePhrase] {
+        let duration = end - start
+        guard duration > maxScreenCueSeconds, group.count > 1 else {
+            return [TimedSubtitlePhrase(start: start, end: end, text: group.joined(separator: " "))]
+        }
+        let shares = group.map { Double(max(1, $0.trimmed.count)) }
+        let totalShare = max(1.0, shares.reduce(0.0, +))
+
+        var result: [TimedSubtitlePhrase] = []
+        var current: [String] = []
+        var pieceStart = start
+        var consumed = 0.0
+        for index in group.indices {
+            let candidateEnd = start + duration * ((consumed + shares[index]) / totalShare)
+            if !current.isEmpty, candidateEnd - pieceStart > maxScreenCueSeconds {
+                let pieceEnd = start + duration * (consumed / totalShare)
+                if pieceEnd > pieceStart {
+                    result.append(TimedSubtitlePhrase(start: pieceStart, end: pieceEnd,
+                                                      text: current.joined(separator: " ")))
+                    pieceStart = pieceEnd
+                    // сброшенное окно иначе настилает уже напечатанные слова во второй кусок
+                    // (замер: «девять десять» появлялось дважды в одной реплике)
+                    current.removeAll(keepingCapacity: true)
+                }
+            }
+            current.append(group[index])
+            consumed += shares[index]
+        }
+        if !current.isEmpty, end > pieceStart {
+            result.append(TimedSubtitlePhrase(start: pieceStart, end: end,
+                                              text: current.joined(separator: " ")))
+        }
+        return result
+    }
+
+    /// Окно показа порции субтитра. Интро-карточка держит кадр до `introCutoffSeconds`, поэтому
+    /// реплику, начавшуюся внутри заставки, включаем с `introResumeSeconds` — и только её
+    /// (прежний безусловный `max(start, 4.55)` сдвигал старт каждой фразы фильма).
+    /// Потолок `totalDuration − 2.0` срезал финальную реплику: теперь клампим только о саму
+    /// длительность и держим нижний пол `minScreenPhraseSeconds`.
+    /// `nextStart` — старт следующей порции того же списка: пол читаемости не имеет права
+    /// настелить текущую порцию поверх следующей (две строки в кадре = мерцание), поэтому при
+    /// наличии соседа `pEnd` клампится его стартом.
+    static func displayWindow(start: Double, end: Double, totalDuration: Double,
+                              nextStart: Double? = nil) -> (start: Double, end: Double)? {
+        guard end > introCutoffSeconds, end > start else { return nil }
+        let pStart = start < introCutoffSeconds ? introResumeSeconds : start
+        var pEnd = min(max(end, pStart + minScreenPhraseSeconds), totalDuration)
+        if let nextStart, nextStart > pStart {
+            pEnd = min(pEnd, nextStart)
+        }
+        guard pEnd > pStart else { return nil }
+        return (pStart, pEnd)
     }
 
     private func buildSynchronizedSubtitlesLayer(
@@ -309,16 +454,25 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         ]
 
         let maxTextWidth = min(W * 0.75, 960.0)
-        let chunked = chunkTimedPhrases(timedPhrases)
+        let chunked = Self.chunkTimedPhrases(timedPhrases)
 
         // Максимальная высота экранной фразы — нижняя кромка стека сабов для водяного знака
         var maxPhraseHeight: CGFloat = 0
 
-        for phrase in chunked {
+        for (index, phrase) in chunked.enumerated() {
             let cleanText = phrase.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanText.isEmpty, phrase.end > phrase.start else { continue }
-            // Не показываем субтитры во время вступительной заставки (0.0-4.5с), чтобы не перекрывать тезис
-            guard phrase.end > 4.5 else { continue }
+
+            // Окно показа: интро-заставка (0.0–4.5с) не перекрывается субтитрами,
+            // потолок по финальной реплике снят — клампим только о длительность эссе
+            guard let window = Self.displayWindow(
+                start: phrase.start,
+                end: phrase.end,
+                totalDuration: totalDuration,
+                nextStart: index + 1 < chunked.count ? chunked[index + 1].start : nil
+            ) else { continue }
+            let pStart = window.start
+            let pEnd = window.end
 
             let subStr = NSAttributedString(string: cleanText.uppercased(), attributes: subAttrs)
             let boundingRect = subStr.boundingRect(
@@ -339,11 +493,6 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
             phraseLayer.contents = renderAttributedText(subStr, size: phraseLayer.frame.size)
             phraseLayer.opacity = 0.0
 
-            // Если фраза началась до окончания заставки, плавно включаем ее сразу после исчезновения заставки (4.55с)
-            let pStart = max(phrase.start, 4.55)
-            let maxEndTime = max(pStart + 0.35, totalDuration - 2.0)
-            let pEnd = min(max(phrase.end, pStart + 0.35), maxEndTime)
-            guard pEnd > pStart else { continue }
             let phraseDuration = pEnd - pStart
             let fadeDuration = min(0.10, phraseDuration * 0.20)
 
@@ -374,22 +523,17 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         return (container, maxPhraseHeight)
     }
 
-    // MARK: - 3. Вступительный подзаголовок темы (Intro Hook, 0.0с – 4.5с)
+    // MARK: - 3. Вступительный тезис эссе (Intro Hook, 0.0с – 4.5с)
 
-    /// Строка интро-карточки: подтверждённая поиском по транскрипту реплика — с атрибуцией
-    /// фильма; без неё — тезис эссе без кавычек и без атрибуции. Выдуманная цитата хуже отсутствующей.
-    /// Атрибуция идёт через тот же гейт `isGarbageTitle`, что и описание: экран и манифест
-    /// не должны называть разное («из фильма „Untitled Film“» против «этого произведения»).
-    static func resolveIntroLine(introQuote: String?, concept: ThematicConcept, movieTitle: String) -> String {
-        let quote = (introQuote ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "«»\"\" \n\t"))
-        if !quote.isEmpty {
-            let film = movieTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            let attributable = !film.isEmpty && !MovieMetadataService.isGarbageTitle(film)
-            let attribution = attributable ? "\n— из фильма «\(film)»" : ""
-            return "«\(quote)»\(attribution)"
-        }
-        let tagline = concept.tagline.trimmed
-        return tagline.isEmpty ? concept.philosophicalPremise.trimmed : tagline
+    /// Единственная строка интро-карточки — короткий философский ТЕЗИС эссе (`arc.introThesis`
+    /// из стадии заземления текстов): без кавычек и без атрибуции фильма. Цитата на экране
+    /// врёт зрителю, если её нельзя услышать в фильме, поэтому `arc.introQuote` на карточку
+    /// больше не приходит (она остаётся единственным источником для описания YouTube).
+    /// Цепочка фолбэка (`introThesis` → `philosophicalPremise` → `tagline`), каппа по границе
+    /// слова и многоточие на укорочении живут в `EssayTextGroundingService.introLineForScreen`
+    /// — карточка и стадия заземления деградируют одним и тем же кодом.
+    static func resolveIntroLine(introThesis: String?, concept: ThematicConcept) -> String {
+        EssayTextGroundingService.introLineForScreen(introThesis, concept: concept)
     }
 
     private func buildIntroTaglineLayer(
@@ -397,8 +541,7 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         concept: ThematicConcept,
         conceptY: CGFloat,
         totalDuration: Double,
-        movieTitle: String = "",
-        introQuote: String? = nil
+        introThesis: String? = nil
     ) -> CALayer {
         let container = CALayer()
         container.frame = CGRect(origin: .zero, size: renderSize)
@@ -420,8 +563,8 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         lineLayer.shadowOffset = CGSize(width: 0, height: -1.0)
         container.addSublayer(lineLayer)
 
-        // Под золотой чертой: подтверждённая реплика фильма либо тезис эссе без кавычек
-        let taglineText = Self.resolveIntroLine(introQuote: introQuote, concept: concept, movieTitle: movieTitle)
+        // Под золотой чертой: единственный текст — философский тезис эссе, без кавычек
+        let taglineText = Self.resolveIntroLine(introThesis: introThesis, concept: concept)
         if !taglineText.isEmpty {
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = .center
@@ -724,217 +867,16 @@ final class LongformSubtitleRenderer: LongformSubtitleRenderingProtocol, Sendabl
         return container
     }
 
-    // MARK: - 4. Карточки смены драматургических актов (Act Transition Cards)
+    // MARK: - 4. Карточки смены актов: с экрана удалены
 
-    private func buildActTransitionCardsLayer(
-        renderSize: CGSize,
-        concept: ThematicConcept,
-        acts: [LongformAct],
-        actStartTimes: [Double] = [],
-        totalDuration: Double
-    ) -> CALayer {
-        let root = CALayer()
-        root.frame = CGRect(origin: .zero, size: renderSize)
-        let t = max(totalDuration, 5.0)
-        let W = renderSize.width
-        let H = renderSize.height
-
-        let accentColor = NSColor(hex: concept.accentColorHex) ?? NSColor(hex: "#FFE45C") ?? .yellow
-        let romanNumerals = ["I", "II", "III", "IV", "V", "VI"]
-
-        var currentTimelineOffset: Double = 2.5 // Синхронизировано с introPadding (Cold Open)
-
-        for (index, act) in acts.enumerated() {
-            let actDuration = act.duration
-            let actStartTimeline = (index < actStartTimes.count && actStartTimes[index] > 0)
-                ? actStartTimes[index]
-                : currentTimelineOffset
-            currentTimelineOffset += actDuration
-
-            // Титры для последующих актов (начиная со второго: Акт II, III, IV), чтобы не перекрывать вступительный интро-слоган
-            guard index > 0, actStartTimeline < totalDuration else { continue }
-
-            let roman = (index < romanNumerals.count) ? romanNumerals[index] : "\(index + 1)"
-            let actPartText = "— ЧАСТЬ \(roman) —"
-            let cleanedTitle = act.title.trimmingCharacters(in: CharacterSet(charactersIn: "«»\" ")).uppercased()
-            let actTitleText = "«\(cleanedTitle)»"
-
-            // 1. Надстрочник части (золотой акцентный, разрядка 5.0, Russo One 18pt)
-            let partFont = SubtitleRenderer.resolveFont(name: "RussoOne-Regular", size: 18.0, fallback: .heavy)
-            let paragraphCenter = NSMutableParagraphStyle()
-            paragraphCenter.alignment = .center
-
-            let partShadow = NSShadow()
-            partShadow.shadowColor = NSColor.black.withAlphaComponent(0.92)
-            partShadow.shadowBlurRadius = 8.0
-            partShadow.shadowOffset = CGSize(width: 0, height: -2.0)
-
-            let partAttrs: [NSAttributedString.Key: Any] = [
-                .font: partFont,
-                .foregroundColor: accentColor,
-                .paragraphStyle: paragraphCenter,
-                .shadow: partShadow,
-                .kern: 5.0
-            ]
-            let partAttributed = NSAttributedString(string: actPartText, attributes: partAttrs)
-            let partSize = partAttributed.size()
-
-            // 2. Название главы (монументальный белый Russo One 34pt, разрядка 3.5, глубокая кино-тень)
-            let titleFont = SubtitleRenderer.resolveFont(name: "RussoOne-Regular", size: 34.0, fallback: .heavy)
-            let titleShadow = NSShadow()
-            titleShadow.shadowColor = NSColor.black.withAlphaComponent(0.98)
-            titleShadow.shadowBlurRadius = 16.0
-            titleShadow.shadowOffset = CGSize(width: 0, height: -3.0)
-
-            let titleAttrs: [NSAttributedString.Key: Any] = [
-                .font: titleFont,
-                .foregroundColor: NSColor.white,
-                .strokeColor: NSColor.black,
-                .strokeWidth: -2.0,
-                .paragraphStyle: paragraphCenter,
-                .shadow: titleShadow,
-                .kern: 3.5
-            ]
-            let titleAttributed = NSAttributedString(string: actTitleText, attributes: titleAttrs)
-            let titleBounding = titleAttributed.boundingRect(
-                with: CGSize(width: W * 0.85, height: 200.0),
-                options: [.usesLineFragmentOrigin, .usesFontLeading]
-            )
-            let titleSize = CGSize(width: ceil(titleBounding.width) + 16.0, height: ceil(titleBounding.height) + 8.0)
-
-            // 3. Подзаголовок акта (tagline от AI-режиссёра): Russo One 15pt, белый 78%,
-            // разрядка 1.2, тень как у заголовка; вхождение между надстрочником и названием.
-            let taglineText = act.tagline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let taglineAttributed: NSAttributedString?
-            let taglineSize: CGSize
-            if taglineText.isEmpty {
-                taglineAttributed = nil
-                taglineSize = .zero
-            } else {
-                let taglineFont = SubtitleRenderer.resolveFont(name: "RussoOne-Regular", size: 15.0, fallback: .heavy)
-                let taglineAttrs: [NSAttributedString.Key: Any] = [
-                    .font: taglineFont,
-                    .foregroundColor: NSColor.white.withAlphaComponent(0.78),
-                    .paragraphStyle: paragraphCenter,
-                    .shadow: titleShadow,
-                    .kern: 1.2
-                ]
-                let attributed = NSAttributedString(string: taglineText, attributes: taglineAttrs)
-                let taglineBounding = attributed.boundingRect(
-                    with: CGSize(width: W * 0.85, height: 120.0),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading]
-                )
-                taglineAttributed = attributed
-                taglineSize = CGSize(width: ceil(taglineBounding.width) + 16.0, height: ceil(taglineBounding.height) + 8.0)
-            }
-
-            // Контейнер без рамок и без плашек (чистая кино-типографика)
-            let containerW = max(partSize.width, max(titleSize.width, taglineSize.width)) + 40.0
-            let lineWidth: CGFloat = 120.0
-            let lineHeight: CGFloat = 2.5
-            let spacingPartToTitle: CGFloat = 6.0
-            let spacingTitleToLine: CGFloat = 12.0
-            // Tagline добавляет высоту своей строки + один дополнительный зазор до
-            // заголовка (зазор надстрочник→tagline переиспользует spacingPartToTitle);
-            // nil/пустой tagline → рендер байт-в-байт как раньше.
-            let spacingTaglineToTitle: CGFloat = 6.0
-            let taglineBlockH = (taglineAttributed == nil) ? 0.0 : taglineSize.height + spacingTaglineToTitle
-            let totalContentH = partSize.height + spacingPartToTitle + taglineBlockH + titleSize.height + spacingTitleToLine + lineHeight
-
-            let containerX = (W - containerW) / 2.0
-            let containerY = H * 0.77 // В верхней трети экрана
-
-            let containerLayer = CALayer()
-            containerLayer.frame = CGRect(x: containerX, y: containerY, width: containerW, height: totalContentH)
-            containerLayer.opacity = 0.0
-
-            // Слой надстрочника
-            let partLayer = CALayer()
-            partLayer.frame = CGRect(
-                x: (containerW - partSize.width) / 2.0,
-                y: totalContentH - partSize.height,
-                width: partSize.width,
-                height: partSize.height
-            )
-            partLayer.contentsScale = 2.0
-            partLayer.contents = renderAttributedText(partAttributed, size: partSize)
-            containerLayer.addSublayer(partLayer)
-
-            // Слой подзаголовка акта (tagline) — сразу под надстрочником части
-            if let taglineAttributed {
-                let taglineLayer = CALayer()
-                taglineLayer.frame = CGRect(
-                    x: (containerW - taglineSize.width) / 2.0,
-                    y: partLayer.frame.minY - spacingPartToTitle - taglineSize.height,
-                    width: taglineSize.width,
-                    height: taglineSize.height
-                )
-                taglineLayer.contentsScale = 2.0
-                taglineLayer.contents = renderAttributedText(taglineAttributed, size: taglineSize)
-                containerLayer.addSublayer(taglineLayer)
-            }
-
-            // Слой названия главы
-            let titleLayerY = partLayer.frame.minY - spacingPartToTitle - taglineBlockH - titleSize.height
-            let titleLayer = CALayer()
-            titleLayer.frame = CGRect(
-                x: (containerW - titleSize.width) / 2.0,
-                y: titleLayerY,
-                width: titleSize.width,
-                height: titleSize.height
-            )
-            titleLayer.contentsScale = 2.0
-            titleLayer.contents = renderAttributedText(titleAttributed, size: titleSize)
-            containerLayer.addSublayer(titleLayer)
-
-            // Золотая акцентная линия под названием главы
-            let lineLayerY = titleLayer.frame.minY - spacingTitleToLine - lineHeight
-            let lineLayer = CALayer()
-            lineLayer.frame = CGRect(
-                x: (containerW - lineWidth) / 2.0,
-                y: lineLayerY,
-                width: lineWidth,
-                height: lineHeight
-            )
-            lineLayer.backgroundColor = accentColor.cgColor
-            lineLayer.cornerRadius = lineHeight / 2.0
-            lineLayer.shadowColor = CGColor(gray: 0, alpha: 0.9)
-            lineLayer.shadowRadius = 6.0
-            lineLayer.shadowOffset = CGSize(width: 0, height: -1.0)
-            containerLayer.addSublayer(lineLayer)
-
-            // Анимация показа: 3.0 секунды (0.4с fade-in, 2.2с hold, 0.4с fade-out)
-            let tStart = actStartTimeline
-            let cardDuration = 3.0
-            let tEnd = min(totalDuration, tStart + cardDuration)
-            guard tEnd > tStart else { continue }
-
-            let k0 = max(0.0, (tStart - 0.01) / t)
-            let k1 = min(1.0, (tStart + 0.40) / t)
-            let k2 = max(k1, (tEnd - 0.40) / t)
-            let k3 = min(1.0, tEnd / t)
-
-            let anim = CAKeyframeAnimation(keyPath: "opacity")
-            anim.values = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
-            anim.keyTimes = [
-                NSNumber(value: 0.0),
-                NSNumber(value: k0),
-                NSNumber(value: k1),
-                NSNumber(value: k2),
-                NSNumber(value: k3),
-                NSNumber(value: 1.0)
-            ]
-            anim.duration = t
-            anim.beginTime = AVCoreAnimationBeginTimeAtZero
-            anim.fillMode = .both
-            anim.isRemovedOnCompletion = false
-            containerLayer.add(anim, forKey: "actTypography_\(index)")
-
-            root.addSublayer(containerLayer)
-        }
-
-        return root
-    }
+    /// Бывший `buildActTransitionCardsLayer` («— ЧАСТЬ II —» + название акта + таглайн,
+    /// 5 подслоёв на каждый переход) удалён целиком: зрительский вердикт — карточка резала
+    /// текст посреди слова и не несла никакой информации, которой нет в модели.
+    /// `act.title`, `act.tagline` и `act.dramaticBeat` живут в `LongformNarrativeArc`,
+    /// редакторе актов (`LongformActEditorView`) и метаданных; `acts`/`actStartTimes`
+    /// сохранены и в протоколе, и в сигнатурах: 13 потребителей ниже по стеку читают эти поля,
+    /// а `LongformActNamingService` возвращает nil на пустом названии — удаление полей
+    /// обрушило бы всю стадию заземления текстов. В кадр они больше не выводятся.
 
     // MARK: - 5. Генерация превью в стиле Shortcast Cinema
 

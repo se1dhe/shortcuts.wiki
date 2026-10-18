@@ -30,25 +30,35 @@ struct SentenceBoundaryDetector: SentenceBoundaryDetecting {
     static let defaultMinSegmentDuration: Double = 10.0
     static let defaultMaxShortsDuration: Double = 58.0
     static let defaultPauseThreshold: Double = 1.0
+    /// 0 = рост конца ограничен только `maxAllowedDuration` (историческое поведение шортсов)
+    static let defaultMaxExtensionSeconds: Double = 0
 
     let headPadding: Double
     let tailPadding: Double
     let minSegmentDuration: Double
     let maxShortsDuration: Double
     let pauseThreshold: Double
+    /// Потолки роста конца клипа при привязке к границе предложения, секунды ОТ СЫРОГО КОНЦА
+    /// диапазона (0 = предел не действует). В longform `maxAllowedDuration` равен
+    /// `targetDuration × 2.2` ≈ 132с, то есть привязка имела право утащить клип на две
+    /// минуты вперёд — ровно так рождались 104.8с @14% речи. Этот кап отдельный от
+    /// `maxAllowedDuration` и ограничивает именно смещение границы.
+    let maxExtensionSeconds: Double
 
     init(
         headPadding: Double = defaultHeadPadding,
         tailPadding: Double = defaultTailPadding,
         minSegmentDuration: Double = defaultMinSegmentDuration,
         maxShortsDuration: Double = defaultMaxShortsDuration,
-        pauseThreshold: Double = defaultPauseThreshold
+        pauseThreshold: Double = defaultPauseThreshold,
+        maxExtensionSeconds: Double = defaultMaxExtensionSeconds
     ) {
         self.headPadding = headPadding
         self.tailPadding = tailPadding
         self.minSegmentDuration = minSegmentDuration
         self.maxShortsDuration = maxShortsDuration
         self.pauseThreshold = pauseThreshold
+        self.maxExtensionSeconds = maxExtensionSeconds
     }
 
     // MARK: - Detected Sentence Model
@@ -175,39 +185,80 @@ struct SentenceBoundaryDetector: SentenceBoundaryDetecting {
         let refinedStart = snapToSentenceStart(timestamp: range.start, sentences: sentences)
         var refinedEnd = snapToSentenceEnd(timestamp: range.end, maxAllowedDuration: maxLimit, sentences: sentences)
 
+        // Абсолютный потолок конца и производный от него ПРЕДЕЛ ДЛИТЕЛЬНОСТИ клипа.
+        // При maxExtensionSeconds == 0 потолок равен refinedStart + maxLimit, предел совпадает
+        // с maxLimit, и весь метод остаётся сегодняшним поведением шортсов байт-в-байт.
+        let endCeiling = sceneEndCeiling(refinedStart: refinedStart, rawEnd: range.end, maxLimit: maxLimit)
+        let cutLimit = max(0, min(maxLimit, endCeiling - refinedStart))
+
         // Invariant guard: ensure refinedEnd is strictly after refinedStart
         if refinedEnd <= refinedStart {
             refinedEnd = max(range.end, refinedStart + minSegmentDuration)
         }
 
-        // If refined range exceeds maxLimit, search backwards for the previous complete sentence ending
-        if (refinedEnd - refinedStart) > maxLimit {
-            let maxCutPoint = refinedStart + maxLimit
+        // If refined range exceeds the limit, search backwards for the previous complete sentence ending
+        if (refinedEnd - refinedStart) > cutLimit {
+            let maxCutPoint = refinedStart + cutLimit
             if let safeEnd = findPreviousSentenceEnd(before: maxCutPoint, sentences: sentences), safeEnd > refinedStart {
                 refinedEnd = safeEnd
             } else {
-                // Fallback: clamp without exceeding maxLimit
-                refinedEnd = min(refinedEnd, refinedStart + maxLimit)
+                // Fallback: clamp without exceeding the limit
+                refinedEnd = min(refinedEnd, refinedStart + cutLimit)
             }
         }
 
         // Ensure minimum duration threshold if candidate dialogue allows
         if (refinedEnd - refinedStart) < minSegmentDuration {
-            // Look for a sentence ending that reaches at least minSegmentDuration while staying within maxLimit
-            if let extendedSentence = sentences.first(where: {
-                let candidateEnd = $0.end + tailPadding
-                return (candidateEnd - refinedStart) >= minSegmentDuration && (candidateEnd - refinedStart) <= maxLimit
-            }) {
-                refinedEnd = extendedSentence.end + tailPadding
+            // Ранний ЛЕГАЛЬНЫЙ конец, а не первый в массиве: предложения в массиве стоят
+            // по времени, но первый конец, «доходящий до minSegmentDuration», в разреженном
+            // фильме живёт в сотнях секунд тишины впереди. Рост не имеет права перелетать предел.
+            let extensions = sentences.filter { sentence in
+                let candidateEnd = sentence.end + tailPadding
+                return (candidateEnd - refinedStart) >= minSegmentDuration && (candidateEnd - refinedStart) <= cutLimit
             }
+            if let earliest = extensions.min(by: { $0.end < $1.end }) {
+                refinedEnd = earliest.end + tailPadding
+            }
+        }
+
+        // Повторное применение предела расширения — после капа и после роста. Снап конца на
+        // длинное предложение и оба инвариантных стража могли увести конец дальше, чем
+        // `сырой конец + maxExtensionSeconds`: клип не имеет права разрастаться в тишину,
+        // поэтому отступаем назад на ближайшую легальную границу предложения.
+        if maxExtensionSeconds > 0 {
+            refinedEnd = clampSceneEnd(refinedEnd, ceiling: endCeiling, refinedStart: refinedStart, sentences: sentences)
         }
 
         // Final invariant guard
         if refinedEnd <= refinedStart {
+            // Вырожденный случай (в диапазоне нет ни одной легальной границы) важнее предела:
+            // клип нулевой длительности не смонтировать, а предельная длина всё ещё в maxLimit
             refinedEnd = max(range.end, refinedStart + minSegmentDuration)
         }
 
         return TimeSegment(start: refinedStart, end: refinedEnd)
+    }
+
+    /// Потолок конца клипа: сырой конец + `maxExtensionSeconds`, но никогда не раньше
+    /// минимальной длительности (иначе рост к minSegmentDuration был бы нелегален по
+    /// построению) и никогда не позже `refinedStart + maxLimit`. `maxExtensionSeconds == 0`
+    /// → потолок ровно `refinedStart + maxLimit` (шортсы).
+    private func sceneEndCeiling(refinedStart: Double, rawEnd: Double, maxLimit: Double) -> Double {
+        let hardMax = refinedStart + maxLimit
+        guard maxExtensionSeconds > 0 else { return hardMax }
+        let base = max(rawEnd, refinedStart + minSegmentDuration)
+        return min(hardMax, base + maxExtensionSeconds)
+    }
+
+    /// Отступ конца к потолку: сперва ближайшая легальная граница предложения НЕ позже потолка
+    /// (резать посреди фразы запрещено), иначе — жёсткий клэмп.
+    private func clampSceneEnd(_ end: Double, ceiling: Double, refinedStart: Double,
+                               sentences: [DetectedSentence]) -> Double {
+        guard end > ceiling else { return end }
+        if let safeEnd = findPreviousSentenceEnd(before: ceiling, sentences: sentences), safeEnd > refinedStart {
+            return safeEnd
+        }
+        return max(ceiling, refinedStart)
     }
 
     // MARK: - Internal Precomputed Helpers

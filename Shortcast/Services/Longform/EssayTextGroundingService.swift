@@ -2,11 +2,13 @@ import Foundation
 import MLXLMCommon
 import OSLog
 
-/// Тексты эссе (названия/биты/подзаголовки актов + интро-реплика) рождаются ПОСЛЕ монтажа:
-/// один LLM-вызов по материалам уже отобранных сцен готовой арки, интро-строка обязательно
-/// проверяется поиском по транскрипту. При любом сбое деградация остаётся заземлённой
-/// (дословная строка транскрипта или тезис эссе без кавычек), никаких per-film таблиц.
-/// Промпт-билдеры, парсер, верификатор и санитайзер — чистые статики (тестируются без LLM).
+/// Тексты эссе (названия/биты/подзаголовки актов + интро) рождаются ПОСЛЕ монтажа:
+/// один LLM-вызов по материалам уже отобранных сцен готовой арки. Интро — ДВЕ разные строки:
+/// `introQuote` (дословная реплика, обязательно проверенная поиском по транскрипту, кормит
+/// описание YouTube) и `introThesis` (философский тезис на экран: парафраз разрешён, зато
+/// обязательна опора на монтаж и лексема темы). При любом сбое деградация остаётся
+/// заземлённой (дословная строка транскрипта либо тезис концепта), никаких per-film таблиц.
+/// Промпт-билдеры, парсер, верификаторы и санитайзер — чистые статики (тестируются без LLM).
 struct EssayTextGroundingService: Sendable {
 
     /// Общий бюджет стадии: 3 попытки внутри обязаны уложиться (TaskGroup-гонка).
@@ -19,6 +21,21 @@ struct EssayTextGroundingService: Sendable {
     /// Нижний порог интро-реплики: держит гейт `checkIntroQuote` и его же текст notice
     /// в одном месте — раньше «2» жил в обоих и мог разъехаться
     static let minIntroQuoteWords = 2
+    /// Интро-ТЕЗИС (строка на экране) — отдельный путь, не реплика: дословность от него
+    /// не требуется (парафраз разрешён пользователем), но формальные пороги свои.
+    /// Держим их рядом с гейтом и notice, чтобы числа не разъехались, как у `minIntroQuoteWords`.
+    static let minIntroThesisWords = 6
+    static let maxIntroThesisWords = 14
+    /// Каппа символов та же, что у реплики: один источник числа, второй копией карточка не живёт
+    static let maxIntroThesisChars = maxIntroQuoteChars
+    /// Каппа материала гейта «опора на монтаж» для пути БЕЗ актов (`montageMaterial(segments:)`:
+    /// `fallbackIntroThesis` без готовых блоков). Ровна четырём актам по `actMaterialCapChars`,
+    /// чтобы объём строки материала не зависел от того, каким из двух путей он собран.
+    /// Живой гейт собирается по актам (`montageMaterial(actMaterials:)`) — см. ниже.
+    static let thesisMaterialCapChars = actMaterialCapChars * 4
+    /// Опора тезиса на монтаж: столько содержательных стемов из материалов актов обязано
+    /// встречаться в строке. Одно совпадение — это случайность (гейт битов знает это с F3).
+    static let thesisMinSharedStems = 2
     static let maxBeatChars = 120
     static let fallbackScanSegments = 2
     static let fallbackMinQuoteWords = 3
@@ -27,6 +44,9 @@ struct EssayTextGroundingService: Sendable {
     /// и не дают биту пройти гейт «бит взят из сцен акта»
     static let wordlessMarker = "(кадры без диалогов)"
     static let noLinesMarker = "(реплик нет)"
+    /// Префикс строки заголовка блока материала: по нему гейты отличают служебный
+    /// заголовок «АКТ I (…)» от первой реплики монтажа и не считают его слова подтверждением
+    static let materialHeaderPrefix = "АКТ "
     /// Гейт бита: одно общее слово с 900-символьным материалом открывало дверь выдуманной прозе
     static let beatMinSharedWords = 2
     static let beatMinSharedShare = 0.30
@@ -119,18 +139,20 @@ struct EssayTextGroundingService: Sendable {
         let spentBudget: Bool
     }
 
-    /// Разобранный ответ: 4 дескриптора + подзаголовки + интро-кандидат
+    /// Разобранный ответ: 4 дескриптора + подзаголовки + интро-кандидат (реплика) + интро-тезис
     struct ParsedEssayTexts: Sendable {
         let acts: [LongformActDescriptor]
         let taglines: [String?]
         let introQuote: String?
+        /// Философская формулировка на экран: дословность не проверяется, проверяются гейты
+        let introThesis: String?
     }
 
     // MARK: - Ручные правки арки
 
-    /// Ручная правка актов меняет ТОЛЬКО `acts`. `introQuote`/`wordlessSpans`/`textsGrounded`
-    /// обязаны пережить её: со сброшенным флагом следующий рендер идёт в `apply` с `llm = nil`
-    /// и затирает заголовок/бит пользователя честными текстами монтажа.
+    /// Ручная правка актов меняет ТОЛЬКО `acts`. `introQuote`/`introThesis`/`wordlessSpans`/
+    /// `textsGrounded` обязаны пережить её: со сброшенным флагом следующий рендер идёт в `apply`
+    /// с `llm = nil` и затирает заголовок/бит пользователя честными текстами монтажа.
     static func applyingManualActEdits(_ acts: [LongformAct], to arc: LongformNarrativeArc) -> LongformNarrativeArc {
         var edited = arc
         edited.acts = acts
@@ -198,7 +220,9 @@ struct EssayTextGroundingService: Sendable {
         return result
     }
 
-    /// Материалы по актам: они уходят и в промпт, и в гейт «бит описывает сцены акта»
+    /// Материалы по актам: они уходят и в промпт, и в гейт «бит описывает сцены акта»,
+    /// и в гейт «тезис опирается на монтаж» (`montageMaterial(actMaterials:)` собирает из них
+    /// одно тело, кап на акт — тот же, что видит модель)
     static func actMaterials(acts: [LongformAct], transcript: Transcript,
                              wordlessSpans: [TimeSegment]) -> [String] {
         acts.enumerated().map { index, act in
@@ -207,17 +231,38 @@ struct EssayTextGroundingService: Sendable {
         }
     }
 
+    /// Только тело блока материала: строка заголовка («АКТ I (…)») — не реплика монтажа
+    static func materialBody(_ block: String) -> String {
+        block.components(separatedBy: "\n").dropFirst().joined(separator: " ")
+    }
+
+    /// Тело материала монтажа для гейтов: служебные пометки и заголовок блока — НЕ материал
+    /// (иначе гейт проходил бы по слову «борьба» из названия типа акта). Принимает и целый
+    /// блок акта («АКТ I (…):\n…»), и уже снятое тело: заголовок опознаётся по префиксу,
+    /// иначе второй проход по смонтированным строкам терял бы ПЕРВУЮ реплику монтажа.
+    static func strippedMaterialBody(_ text: String) -> String {
+        let body = text.hasPrefix(materialHeaderPrefix) ? materialBody(text) : text
+        return body
+            .replacingOccurrences(of: wordlessMarker, with: " ")
+            .replacingOccurrences(of: noLinesMarker, with: " ")
+    }
+
     private static func actMaterialHeader(actIndex: Int, act: LongformAct) -> String {
         let romanNumerals = ["I", "II", "III", "IV"]
         let roman = actIndex < romanNumerals.count ? romanNumerals[actIndex] : "\(actIndex + 1)"
-        return "АКТ \(roman) (\(act.type.rawValue)):"
+        return "\(materialHeaderPrefix)\(roman) (\(act.type.rawValue)):"
     }
 
     // MARK: - Промпт (статик)
 
     static func essayTextsSystemPrompt(movieTitle: String, concept: ThematicConcept,
                                        actsMaterial: String) -> String {
-        """
+        // Пороги интро-строк в ТРЕБОВАНИЯХ интерполированы из констант гейтов: литералы
+        // «2-12»/«6-14» разъезжались с `checkIntroQuote`/`checkIntroThesis` молча — модель
+        // штрафовали за форму, которую её же гейт не требовал
+        let quoteWords = "\(minIntroQuoteWords)-\(maxIntroQuoteWords)"
+        let thesisWords = "\(minIntroThesisWords)-\(maxIntroThesisWords)"
+        return """
         Ты — драматург Shortcast Cinema. Ниже — ГОТОВЫЙ МОНТАЖ эссе «\(concept.word)» по фильму \
         «\(movieTitle)»: реальные реплики тех сцен, которые вошли в каждый акт, в порядке монтажа.
         Слоган темы: \(concept.tagline)
@@ -228,21 +273,24 @@ struct EssayTextGroundingService: Sendable {
 
         ТРЕБОВАНИЯ:
         - title: 2-5 слов, без слова «Акт» и без кавычек; обязан следовать из реплик этого акта.
-        - dramaticBeat: до 120 символов, о том, что РЕАЛЬНО происходит в отобранных сценах акта.
+        - dramaticBeat: до \(maxBeatChars) символов, о том, что РЕАЛЬНО происходит в отобранных сценах акта.
         - tagline: до 60 символов; ЗАПРЕЩЕНО повторять слоган темы или подзаголовок другого акта.
-        - introQuote: ОДНА реплика 2-12 слов дословно из материалов Акта I (строка интро-карточки).
+        - introQuote: ОДНА реплика \(quoteWords) слов дословно из материалов Акта I (строка описания).
+        - introThesis: \(thesisWords) слов, одно предложение с точкой на конце — О ЧЁМ это эссе и почему
+          это важно зрителю. Перефраз РАЗРЕШЁН, но тезис обязан опираться на материалы актов
+          (их слова и формы) и содержать слово темы «\(concept.word)» или его однокоренное.
         - ЗАПРЕЩЕНО выдумывать имена, события и реплики, которых нет в материалах актов.
         - Типы актов строго в заданном порядке: hook, downfall, struggle, catharsis.
 
         ФОРМАТ — СТРОГО валидный JSON без markdown:
-        {"acts":[{"type":"hook","title":"...","dramaticBeat":"...","tagline":"..."},{"type":"downfall","title":"...","dramaticBeat":"...","tagline":"..."},{"type":"struggle","title":"...","dramaticBeat":"...","tagline":"..."},{"type":"catharsis","title":"...","dramaticBeat":"...","tagline":"..."}],"introQuote":"..."}
+        {"acts":[{"type":"hook","title":"...","dramaticBeat":"...","tagline":"..."},{"type":"downfall","title":"...","dramaticBeat":"...","tagline":"..."},{"type":"struggle","title":"...","dramaticBeat":"...","tagline":"..."},{"type":"catharsis","title":"...","dramaticBeat":"...","tagline":"..."}],"introQuote":"...","introThesis":"..."}
         """
     }
 
     static func essayTextsUserPrompt() -> String {
         """
-        Собери тексты 4 актов и интро-реплику по материалам готового монтажа. \
-        Верни СТРОГО валидный JSON-объект с полями "acts" и "introQuote".
+        Собери тексты 4 актов, интро-реплику и интро-тезис по материалам готового монтажа. \
+        Верни СТРОГО валидный JSON-объект с полями "acts", "introQuote" и "introThesis".
         """
     }
 
@@ -250,7 +298,7 @@ struct EssayTextGroundingService: Sendable {
 
     /// Пословную типизацию 4 актов отдаёт LongformActNamingService.parseActDescriptors
     /// (порядок типов, непустые titles, nil при любом нарушении) — второй копии парсера нет;
-    /// отсюда дочитываются только дополнительные поля "tagline" и "introQuote".
+    /// отсюда дочитываются только дополнительные поля "tagline", "introQuote" и "introThesis".
     static func parseEssayTexts(from jsonText: String) -> ParsedEssayTexts? {
         let clean = cleanedJSONText(jsonText)
         guard let acts = actDescriptors(from: clean) else { return nil }
@@ -259,6 +307,7 @@ struct EssayTextGroundingService: Sendable {
         struct RawEssay: Decodable {
             let acts: [RawEssayAct]?
             let introQuote: String?
+            let introThesis: String?
         }
 
         var extra: RawEssay?
@@ -274,7 +323,7 @@ struct EssayTextGroundingService: Sendable {
            startArr.lowerBound <= endArr.lowerBound,
            let data = String(clean[startArr.lowerBound..<endArr.upperBound]).data(using: .utf8),
            let rawActs = try? JSONDecoder().decode([RawEssayAct].self, from: data) {
-            extra = RawEssay(acts: rawActs, introQuote: nil)
+            extra = RawEssay(acts: rawActs, introQuote: nil, introThesis: nil)
         }
 
         let rawTaglines = extra?.acts ?? []
@@ -284,8 +333,10 @@ struct EssayTextGroundingService: Sendable {
             return raw
         }
         let introQuote = extra?.introQuote?.trimmed
+        let introThesis = extra?.introThesis?.trimmed
         return ParsedEssayTexts(acts: acts, taglines: taglines,
-                                introQuote: (introQuote?.isEmpty == false) ? introQuote : nil)
+                                introQuote: (introQuote?.isEmpty == false) ? introQuote : nil,
+                                introThesis: (introThesis?.isEmpty == false) ? introThesis : nil)
     }
 
     /// Обрыв потока посреди JSON на таймауте стадии — замеренный случай (как в культ-стадии):
@@ -448,7 +499,10 @@ struct EssayTextGroundingService: Sendable {
         capToWordBoundary(text, limit: maxIntroQuoteChars)
     }
 
-    private static func capToWordBoundary(_ text: String, limit: Int) -> (text: String, truncated: Bool) {
+    /// Единый механический капп всех текстов эссе (реплики, биты, интро-тезис, таглайны актов):
+    /// обрыв посреди слова читается как выдумка. `internal static` — им пользуются и стадии
+    /// заземления, и перепроверка, и рендер карточек (Batch 2: таглайны актов).
+    static func capToWordBoundary(_ text: String, limit: Int) -> (text: String, truncated: Bool) {
         guard text.count > limit else { return (text, false) }
         let head = String(text.prefix(limit))
         guard let lastSpace = head.lastIndex(where: { $0.isWhitespace }) else { return (head, true) }
@@ -498,6 +552,251 @@ struct EssayTextGroundingService: Sendable {
             best = candidate
         }
         return best.map { (text: $0.text, range: $0.range) }
+    }
+
+    // MARK: - Интро-тезис (статики)
+
+    /// Причина, по которой интро-тезис НЕ прошёл гейты. Тип ОТДЕЛЬНЫЙ от `IntroRejection`:
+    /// пути не пересекаются — реплика обязана звучать в фильме дословно (`locateQuote`), от
+    /// тезиса дословность не требуется (вердикт пользователя: «разреши перефраз»), поэтому
+    /// общая причина «не нашлось в транскрипте» для него физически невозможна, а notices
+    /// двух путей обязаны читаться раздельно.
+    /// Порядок case'ов = порядок гейтов в `checkIntroThesis`; принятый тезис — `nil`.
+    enum ThesisRejection: Sendable, Equatable {
+        case tooShort(words: Int)
+        case tooLong(words: Int)
+        case tooManyChars(chars: Int)
+        case noTerminalPunctuation(words: Int)
+        case noThematicKeyword(words: Int)
+        case emptyMaterial(words: Int)
+        case weakMontage(words: Int, shared: Int, thesisWords: Int, materialWords: Int)
+    }
+
+    /// Результат гейта тезиса. НЕ `IntroCheckResult`: у принятой реплики есть диапазон
+    /// транскрипта и флаг обрезки, у тезиса диапазона нет — переиспользование заставило бы
+    /// выдумать `range`.
+    enum ThesisCheckResult: Sendable, Equatable {
+        case accepted(text: String)
+        case rejected(ThesisRejection)
+    }
+
+    /// Интро-тезис, собранный для экрана: сама строка, откуда она взята и числа для ОДНОЙ
+    /// notice деградации. `arc.introThesis` хранит только `text`.
+    struct IntroThesis: Sendable, Equatable {
+        let text: String
+        let source: String
+        let truncated: Bool
+        /// Сколько содержательных стемов строки прозвучало в монтаже (мера честности)
+        let sharedStems: Int
+    }
+
+    /// Единственная последовательность гейтов интро-тезиса: 6–14 слов, терминальная
+    /// пунктуация (`.`/`!`/`…`), ≤ `maxIntroThesisChars`, ≥1 лексема темы и ≥ `thesisMinSharedStems`
+    /// содержательных стемов из материала монтажа. Дословное совпадение с репликой фильма
+    /// НЕ бракуется: парафраз разрешён, а честность строки держится гейтами опоры и темы.
+    static func checkIntroThesis(_ text: String, actMaterial: String, concept: ThematicConcept)
+        -> ThesisCheckResult {
+        let clean = trimmedThesis(text)
+        let words = thesisWordCount(clean)
+        guard words >= minIntroThesisWords else { return .rejected(.tooShort(words: words)) }
+        guard words <= maxIntroThesisWords else { return .rejected(.tooLong(words: words)) }
+        guard clean.count <= maxIntroThesisChars else { return .rejected(.tooManyChars(chars: clean.count)) }
+        guard hasTerminalPunctuation(clean) else {
+            return .rejected(.noTerminalPunctuation(words: words))
+        }
+        let lower = clean.lowercased()
+        guard LongformNarrativeDirector.extractThematicKeywords(for: concept)
+                .contains(where: { !$0.isEmpty && lower.contains($0) }) else {
+            return .rejected(.noThematicKeyword(words: words))
+        }
+        let gate = materialOverlap(claim: clean, material: actMaterial)
+        guard gate.materialWords > 0 else { return .rejected(.emptyMaterial(words: words)) }
+        guard gate.shared >= thesisMinSharedStems else {
+            return .rejected(.weakMontage(words: words, shared: gate.shared,
+                                          thesisWords: gate.claimWords, materialWords: gate.materialWords))
+        }
+        return .accepted(text: clean)
+    }
+
+    /// Диагностика отказа того же гейта, что делает `checkIntroThesis`: чистая, без LLM,
+    /// второй копии гейтов нет (тот же приём, что у `introRejection` для реплики).
+    static func thesisRejection(_ text: String, actMaterial: String, concept: ThematicConcept)
+        -> ThesisRejection? {
+        if case .rejected(let rejection) = checkIntroThesis(text, actMaterial: actMaterial, concept: concept) {
+            return rejection
+        }
+        return nil
+    }
+
+    /// Одна notice с причиной браковки тезиса: сколько в строке слов и символов, сколько стемов
+    /// нашлось в монтаже при каком пороге — то, что отличает «модель выдала лозунг не о фильме»
+    /// от «формулировка не влезла в каппу».
+    static func thesisRejectionNotice(candidate: String, rejection: ThesisRejection) -> String {
+        let clean = trimmedThesis(candidate)
+        let detail: String
+        switch rejection {
+        case .tooShort(let words):
+            detail = "слов \(words) — нужно минимум \(minIntroThesisWords)"
+        case .tooLong(let words):
+            detail = "слов \(words) — сверх каппы \(maxIntroThesisWords)"
+        case .tooManyChars(let chars):
+            detail = "символов \(chars) — сверх каппы \(maxIntroThesisChars)"
+        case .noTerminalPunctuation(let words):
+            detail = "слов \(words) — на конце нет точки, восклицания или многоточия"
+        case .noThematicKeyword(let words):
+            detail = "слов \(words) — ни одна лексема темы в строке не встречается"
+        case .emptyMaterial(let words):
+            detail = "слов \(words) — материал монтажа пуст (0 значимых слов проверять нечем)"
+        case .weakMontage(let words, let shared, let thesisWords, let materialWords):
+            detail = "слов \(words) — общих стемов с монтажом \(shared) из \(thesisWords) "
+            + "при пороге \(thesisMinSharedStems), слов в материале: \(materialWords)"
+        }
+        return "интро-тезис отвергнут: \(clean.count) симв., \(detail)"
+    }
+
+    /// Строка лога перепроверки тезиса после правок ревью либо `nil`, когда печатать её
+    /// нельзя. `arc.introThesis` хранит только текст, поэтому формальные гейты неизбежно
+    /// бракуют строку, которую в арку положил собственный фолбэк (`fallbackIntroThesis`
+    /// сознательно без гейта): отказ есть, а экран не изменился — значит деградации нет
+    /// и лгать про неё в логе каждый репересбор после ревью нечем.
+    static func thesisRecheckNotice(before: String?, rejection: ThesisRejection?,
+                                    after: IntroThesis?) -> String? {
+        guard let rejection, before?.trimmed.isEmpty == false else { return nil }
+        if let after, after.text == before?.trimmed { return nil }
+        return thesisRejectionNotice(candidate: before ?? "", rejection: rejection)
+            + "; после правок ревью — " + thesisOutcomeText(after)
+    }
+
+    /// Интро-тезис без LLM (или когда кандидат модели отвергнут): `philosophicalPremise`
+    /// концепта, при её пустоте — `tagline`, всегда по границе слова (`capToWordBoundary`).
+    /// Гейт `checkIntroThesis` здесь НЕ применяется: экран не имеет права остаться пустым,
+    /// а сочинять строку за модель сервис не уполномочен — берутся только собственные
+    /// данные концепта. Число опоры на монтаж возвращается для одной notice вызывающего.
+    static func fallbackIntroThesis(concept: ThematicConcept, actSegments: [TimeSegment],
+                                    transcript: Transcript, wordlessSpans: [TimeSegment] = [],
+                                    material: String? = nil) -> IntroThesis? {
+        guard let line = conceptThesisLine(concept) else { return nil }
+        let montage = material ?? montageMaterial(segments: actSegments, transcript: transcript,
+                                                 wordlessSpans: wordlessSpans)
+        return IntroThesis(text: line.text, source: line.source, truncated: line.truncated,
+                           sharedStems: materialOverlap(claim: line.text, material: montage).shared)
+    }
+
+    /// Цепочка фолбэка интро БЕЗ LLM и без транскрипта: `philosophicalPremise` → `tagline`,
+    /// каппа по границе слова и честное многоточие на укорочении. Одна на два места:
+    /// стадию заземления (`fallbackIntroThesis`) и интро-карточку (`introLineForScreen`) —
+    /// раньше рендер имел свою копию цепочки, которая резала строку без маркировки.
+    static func conceptThesisLine(_ concept: ThematicConcept)
+        -> (text: String, source: String, truncated: Bool)? {
+        for (raw, source) in [(concept.philosophicalPremise, "philosophicalPremise концепта"),
+                              (concept.tagline, "tagline концепта")] {
+            let clean = trimmedThesis(raw)
+            guard !clean.isEmpty else { continue }
+            let capped = capToWordBoundary(clean, limit: maxIntroThesisChars)
+            return (finishedThesisLine(capped.text, truncated: capped.truncated), source, capped.truncated)
+        }
+        return nil
+    }
+
+    /// Единственная строка интро-карточки: заземлённый тезис эссе, при его отсутствии —
+    /// цепочка концепта. Кавычки срезаются на любом входе LLM (цитата на экране врёт),
+    /// длина — тот же `maxIntroThesisChars` с многоточием на укорочении.
+    static func introLineForScreen(_ introThesis: String?, concept: ThematicConcept) -> String {
+        let candidate = trimmedThesis(introThesis ?? "")
+        guard !candidate.isEmpty else { return conceptThesisLine(concept)?.text ?? "" }
+        let capped = capToWordBoundary(candidate, limit: maxIntroThesisChars)
+        return finishedThesisLine(capped.text, truncated: capped.truncated)
+    }
+
+    /// Сборка интро-тезиса для обеих стадий (заземление и перепроверка после правок ревью):
+    /// кандидат модели проходит гейты, при отказе — или когда кандидата нет вовсе — берётся
+    /// тезис концепта. Notice не печатает: у стадий разные формулировки события, а вот
+    /// ПОРЯДОК выбора обязан быть общим — второй копии гейтов в файле нет.
+    static func resolvedIntroThesis(candidate: String?, concept: ThematicConcept, actSegments: [TimeSegment],
+                                    transcript: Transcript, wordlessSpans: [TimeSegment],
+                                    material: String) -> (thesis: IntroThesis?, rejection: ThesisRejection?) {
+        if let candidate, !candidate.trimmed.isEmpty {
+            switch checkIntroThesis(candidate, actMaterial: material, concept: concept) {
+            case .accepted(let text):
+                return (IntroThesis(text: text, source: "кандидат LLM прошёл гейты слов, темы и монтажа",
+                                    truncated: false,
+                                    sharedStems: materialOverlap(claim: text, material: material).shared), nil)
+            case .rejected(let rejection):
+                return (fallbackIntroThesis(concept: concept, actSegments: actSegments, transcript: transcript,
+                                            wordlessSpans: wordlessSpans, material: material), rejection)
+            }
+        }
+        return (fallbackIntroThesis(concept: concept, actSegments: actSegments, transcript: transcript,
+                                    wordlessSpans: wordlessSpans, material: material), nil)
+    }
+
+    /// Числа итогового тезиса в одну строку: источник, длина, слова и фактическая опора
+    /// на монтаж при текущем пороге — ровно то, чего не хватало, чтобы видеть деградацию.
+    static func thesisOutcomeText(_ thesis: IntroThesis?) -> String {
+        guard let thesis else {
+            return "источника нет: у концепта пустые и philosophicalPremise, и tagline"
+        }
+        let cut = thesis.truncated ? ", укорочено по границе слова до \(maxIntroThesisChars) симв." : ""
+        return "\(thesis.source) — \(thesis.text.count) симв., \(thesisWordCount(thesis.text)) слов, "
+            + "опорных стемов монтажа \(thesis.sharedStems) при пороге \(thesisMinSharedStems)\(cut)"
+    }
+
+    /// Материал ВСЕГО монтажа для гейта тезиса, собранный по БЛОКАМ АКТОВ: ровно те же
+    /// `actMaterialBlock` с тем же `actMaterialCapChars` на акт, что уходят в промпт, без
+    /// служебных заголовков. Прежняя склейка всех сегментов в один блок, резанный
+    /// `thesisMaterialCapChars`, показывала гейту начало монтажа: живое эссе (758 с ≈ 9–15 тыс.
+    /// символов) теряло акт катарсиса целиком, и честно парафразирующий его тезис браковался
+    /// как `.weakMontage`, тогда как промпт те же 4 блока получал.
+    static func montageMaterial(acts: [LongformAct], transcript: Transcript,
+                                wordlessSpans: [TimeSegment] = []) -> String {
+        montageMaterial(actMaterials: actMaterials(acts: acts, transcript: transcript,
+                                                    wordlessSpans: wordlessSpans))
+    }
+
+    /// То же тело гейта из уже собранных материалов актов — общий для стадии заземления
+    /// и перепроверки, чтобы блоки не считались дважды
+    static func montageMaterial(actMaterials materials: [String]) -> String {
+        materials.map(strippedMaterialBody)
+            .map { $0.trimmed }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    /// Материал гейта по одним лишь интервалам монтажа (актов нет): тот же `actMaterialBlock`,
+    /// но одним блоком по `thesisMaterialCapChars`. Путь для `fallbackIntroThesis` без готовых
+    /// блоков и для тестов; на живой арке он заведомо уже, чем per-act сборка выше.
+    static func montageMaterial(segments: [TimeSegment], transcript: Transcript,
+                                wordlessSpans: [TimeSegment] = []) -> String {
+        guard !segments.isEmpty else { return "" }
+        let wrapped = LongformAct(type: .hook, title: "", dramaticBeat: "", segments: segments)
+        let block = actMaterialBlock(actIndex: 0, act: wrapped, transcript: transcript,
+                                     wordlessSpans: wordlessSpans, cap: thesisMaterialCapChars)
+        return strippedMaterialBody(block)
+    }
+
+    private static func trimmedThesis(_ text: String) -> String {
+        text.trimmingCharacters(in: CharacterSet(charactersIn: "«»\"\" ' \n\t")).trimmed
+    }
+
+    private static func thesisWordCount(_ text: String) -> Int {
+        text.split(whereSeparator: { $0.isWhitespace }).count
+    }
+
+    /// Терминальная пунктуация после снятых кавычек: тезис без точки на конце — обрывок,
+    /// а не мысль; `?` в список не входит сознательно (карточка не задаёт вопрос).
+    static func hasTerminalPunctuation(_ text: String) -> Bool {
+        guard let last = text.trimmingCharacters(in: CharacterSet(charactersIn: "«»\"\" ' \n\t—-"))
+                .last else { return false }
+        return last == "." || last == "!" || last == "…"
+    }
+
+    /// Каппа по границе слова обрывает мысль — многоточие честно отмечает укорочение.
+    /// Исходную пунктуацию НЕ выдумываем: если строка не обрезалась, добавлять нечего.
+    private static func finishedThesisLine(_ text: String, truncated: Bool) -> String {
+        guard truncated, !text.isEmpty, !hasTerminalPunctuation(text) else { return text }
+        let budget = maxIntroThesisChars - 1
+        let base = text.count > budget ? capToWordBoundary(text, limit: budget).text : text
+        return base + "…"
     }
 
     // MARK: - Санитизация текстов (статик)
@@ -591,14 +890,25 @@ struct EssayTextGroundingService: Sendable {
     /// Бит заземлён, если ≥2 значимых (≥3 букв и не служебных: служба проверяется стемом,
     /// `isServiceWord`) его слова прозвучали в отобранных сценах этого акта
     /// ХОТЯ БЫ В ОДНОЙ СЛОВОФОРМЕ, и составляют ≥30% значимых слов бита.
-    /// Служебные метки и заголовок блока — не материал, иначе выдуманный бит
-    /// проходил бы гейт по слову «борьба» из названия типа акта или по предлогу «и».
+    /// Заголовок блока и служебные пометки вычищает `strippedMaterialBody` — общий для
+    /// битов и тезиса, иначе гейт проходил бы по слову «борьба» из названия типа акта.
     static func beatMaterialOverlap(beat: String, material: String)
         -> (shared: Int, beatWords: Int, materialWords: Int) {
-        let fromMaterial = materialWords(material)
-        let fromBeat = contentWords(beat)
-        return (stemSharedCount(beatWords: fromBeat, materialWords: fromMaterial),
-                fromBeat.count, fromMaterial.count)
+        let gate = materialOverlap(claim: beat, material: material)
+        return (gate.shared, gate.claimWords, gate.materialWords)
+    }
+
+    /// Общий счётчик опоры текста на материал монтажа: столько значимых стемов текста
+    /// найдено в блоке, и сколько значимых слов в самом тексте и в материале. Им меряются
+    /// и бит акта (пороги `beatMinSharedWords`/`beatMinSharedShare`), и интро-тезис
+    /// (порог `thesisMinSharedStems`) — второй копии стемминга в файле нет.
+    /// `material` принимает и целый блок акта, и собранное тело всего монтажа.
+    static func materialOverlap(claim: String, material: String)
+        -> (shared: Int, claimWords: Int, materialWords: Int) {
+        let fromMaterial = contentWords(strippedMaterialBody(material))
+        let fromClaim = contentWords(claim)
+        return (stemSharedCount(beatWords: fromClaim, materialWords: fromMaterial),
+                fromClaim.count, fromMaterial.count)
     }
 
     /// Сколько значимых слов бита найдены в материале в любой форме. Счёт по словам бита
@@ -623,14 +933,6 @@ struct EssayTextGroundingService: Sendable {
         if lhs.contains(rhs) || rhs.contains(lhs) { return true }
         let prefixLen = min(min(lhs.count, rhs.count), 5)
         return lhs.prefix(prefixLen) == rhs.prefix(prefixLen)
-    }
-
-    private static func materialWords(_ block: String) -> Set<String> {
-        let body = block.components(separatedBy: "\n").dropFirst().joined(separator: " ")
-        let stripped = body
-            .replacingOccurrences(of: wordlessMarker, with: " ")
-            .replacingOccurrences(of: noLinesMarker, with: " ")
-        return contentWords(stripped)
     }
 
     private static func contentWords(_ text: String) -> Set<String> {
@@ -660,7 +962,7 @@ struct EssayTextGroundingService: Sendable {
     /// ДО ревью; перерендер стадию заземления пропускает (`textsGrounded == true`), поэтому
     /// неподтверждённое само не исцеляется. Модель здесь не вызывается (`startLongformRebuild`
     /// не передаёт контейнер) — перепроверка чисто механическая: бит уступает честному биту
-    /// новых сцен, интро-строка снимается.
+    /// новых сцен, дословная интро-строка снимается, интро-тезис уступает тезису концепта.
     static func recheckTexts(afterMutation arc: LongformNarrativeArc, transcript: Transcript) -> LongformNarrativeArc {
         var checked = arc
         guard arc.textsGrounded, !transcript.segments.isEmpty else { return checked }
@@ -690,6 +992,34 @@ struct EssayTextGroundingService: Sendable {
             Self.logger.notice("интро после правок ревью: реплика \(quote.count, privacy: .public) симв. больше не звучит в монтаже из \(arc.segments.count, privacy: .public) сегм. — строка снята")
             checked.introQuote = nil
         }
+
+        // Интро-ТЕЗИС после правок: лексема темы от монтажа не зависит, а опора на монтаж —
+        // зависит: вырезанный клип уносит из эфира строки, которыми тезис подтверждался.
+        // Снимать тезис «в ноль» нельзя — карточка обязана что-то показать, поэтому на место
+        // вставается тезис самого концепта, и обе стороны события умещаются в одну notice.
+        // Материал гейта — по блокам актов (тот же кап на акт, что у промпта): одноблочная
+        // склейка по `arc.segments` обрезала начало монтажа и врать про `.weakMontage`
+        // заставляла тезис, подтверждённый финальным актом.
+        let thesisMaterial = montageMaterial(acts: arc.acts, transcript: transcript,
+                                             wordlessSpans: checked.wordlessSpans)
+        let hadThesis = arc.introThesis?.trimmed.isEmpty == false
+        let resolvedThesis = resolvedIntroThesis(candidate: arc.introThesis, concept: arc.concept,
+                                                 actSegments: arc.segments, transcript: transcript,
+                                                 wordlessSpans: checked.wordlessSpans, material: thesisMaterial)
+        if hadThesis, let rejection = resolvedThesis.rejection {
+            // Если и тезиса концепта нет, оставляем прежний: пустая карточка честнее не бывает
+            checked.introThesis = resolvedThesis.thesis?.text ?? arc.introThesis
+            if let line = thesisRecheckNotice(before: arc.introThesis, rejection: rejection,
+                                              after: resolvedThesis.thesis) {
+                Self.logger.notice("\(line, privacy: .public)")
+            }
+        } else if !hadThesis, let thesis = resolvedThesis.thesis {
+            // Архив, собранный до появления поля: правка ревью — единственный момент, где
+            // карточка ещё может получить тезис (стадия заземления на textsGrounded не входит)
+            let line = "интро-тезис после правок ревью: поля в архиве не было — " + thesisOutcomeText(thesis)
+            Self.logger.notice("\(line, privacy: .public)")
+            checked.introThesis = thesis.text
+        }
         return checked
     }
 
@@ -697,7 +1027,8 @@ struct EssayTextGroundingService: Sendable {
 
     /// Применяет заземление к собранной арке; идемпотентен по arc.textsGrounded на уровне
     /// вызывающего координатора. Никогда не бросает: при сбое LLM тексты выводятся из
-    /// реально смонтированных сцен, интро-строка — сканом транскрипта.
+    /// реально смонтированных сцен, интро-реплика — сканом транскрипта, интро-тезис —
+    /// тезисом концепта (`fallbackIntroThesis`), экран не остаётся пустым.
     static func apply(to arc: LongformNarrativeArc, transcript: Transcript, movieTitle: String,
                       llm: ModelContainer?) async -> LongformNarrativeArc {
         var grounded = arc
@@ -720,6 +1051,7 @@ struct EssayTextGroundingService: Sendable {
 
         var llmTexts: [EssayActTexts]?
         var introCandidate: String?
+        var thesisCandidate: String?
         var degradation = "LLM не передана"
 
         if let llm {
@@ -745,6 +1077,7 @@ struct EssayTextGroundingService: Sendable {
                                             concept: arc.concept, existingBeats: arc.acts.map(\.dramaticBeat),
                                             actMaterials: materials, honestBeats: honest.map(\.beat))
                 introCandidate = parsed.introQuote
+                thesisCandidate = parsed.introThesis
             } else {
                 degradation = Self.degradationNote(raced.generation, timedOut: raced.timedOut)
             }
@@ -760,7 +1093,7 @@ struct EssayTextGroundingService: Sendable {
                     grounded.acts[index].tagline = tagline
                 }
             }
-            Self.logger.notice("тексты эссе: \(llmTexts.count, privacy: .public)/\(arc.acts.count, privacy: .public) актов переписаны по готовому монтажу, интро-кандидат \(introCandidate?.count ?? 0, privacy: .public) симв.")
+            Self.logger.notice("тексты эссе: \(llmTexts.count, privacy: .public)/\(arc.acts.count, privacy: .public) актов переписаны по готовому монтажу, интро-кандидат \(introCandidate?.count ?? 0, privacy: .public) симв., интро-тезис-кандидат \(thesisCandidate?.count ?? 0, privacy: .public) симв.")
         } else {
             // Одна notice на всю деградацию: честные тексты реально пошли на экран, здесь же
             // и число актов без реплики — вне этой ветки заглушки не видны и лгать не должны
@@ -807,6 +1140,20 @@ struct EssayTextGroundingService: Sendable {
         // Одна notice на исход интро-строки: источник + числа + была ли обрезка
         let trimming = intro?.truncated == true ? " + укорочено до монтажа и каппа \(Int(maxIntroQuoteChars)) симв." : ""
         Self.logger.notice("интро: \(introSource, privacy: .public)\(trimming, privacy: .public) — \(intro?.text.count ?? 0, privacy: .public) симв. из \(arc.segments.count, privacy: .public) сегментов эссе; 0 = тезис эссе без кавычек")
+
+        // Интро-ТЕЗИС — отдельный путь к экрану: реплику описание цитирует дословно, а карточка
+        // обязана думать. Дословность от тезиса не требуется (парафраз разрешён), поэтому
+        // проверяются форма (6–14 слов, пунктуация, каппа), лексема темы и опора на монтаж.
+        // Одна notice на событие: исход, а при браковке кандидата — и причина с числами.
+        let thesisMaterial = montageMaterial(actMaterials: materials)
+        let resolvedThesis = resolvedIntroThesis(candidate: thesisCandidate, concept: arc.concept,
+                                                 actSegments: arc.segments, transcript: transcript,
+                                                 wordlessSpans: arc.wordlessSpans, material: thesisMaterial)
+        grounded.introThesis = resolvedThesis.thesis?.text
+        let thesisLine = resolvedThesis.rejection.map {
+            thesisRejectionNotice(candidate: thesisCandidate ?? "", rejection: $0) + "; на экран — "
+        } ?? "интро-тезис: "
+        Self.logger.notice("\(thesisLine + thesisOutcomeText(resolvedThesis.thesis), privacy: .public)")
 
         grounded.textsGrounded = true
         return grounded

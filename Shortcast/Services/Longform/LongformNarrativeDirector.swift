@@ -1,9 +1,53 @@
 import Foundation
+import OSLog
 
 /// Реализация 4-актного режиссера длинных кинематографических видео Shortcast Cinema
 /// Логи деградаций текстов акты не печатают отсюда: финальный писатель — пост-монтажная
-/// стадия заземления, она и выдаёт единственную notice.
+/// стадия заземления, она и выдаёт единственную notice. Речевые же гейты живут здесь,
+/// поэтому и единственные notice «акт не добран» / «цепочка остановлена» печатают тут.
 final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
+
+    private static let logger = Logger(subsystem: "app.shortcast", category: "LongformNarrativeDirector")
+
+    // MARK: - Политика речи и разброса (единые числа для меню, чейнинга и добора)
+
+    /// Пол речевого покрытия одного клипа: сцена с долей речи ниже этой не попадает ни в меню
+    /// акта, ни в цепочку, ни в добор. Замер прогона 2026-10-18: 477с из 758с эфира были тишиной.
+    /// Исключение — терминальные безмолвные клипы (D17): они добавляются мимо этого гейта
+    /// целиком, молчание там намеренное и ограничено `wordlessSpans`.
+    public static let minClipSpeechCoverage: Double = 0.35
+    /// Горизонт чейнинга: следующая сцена акта обязана начинаться не дальше этого числа секунд
+    /// от конца предыдущей. Прежний `horizonRetries` двигал потолок на 2–3 бюджета акта назад
+    /// и рождал разброс 1100–1728с.
+    public static let chainHorizonSeconds: Double = 180.0
+    /// Пол недобора акта: пока собрано меньше этой доли бюджета, цепочке разрешено прыгать
+    /// вперёд дальше предпочтительного горизонта. На фильме с островами речи по 60с через
+    /// пропуски в сотни секунд акт иначе физически не добирает бюджет, и эссе выходит вдвое
+    /// короче задания — недобор для зрителя хуже, чем один видимый прыжок (он печатается в лог).
+    static let chainRestartFillFloor: Double = 0.6
+    /// Жёсткий предел такого прыжка. `chainHorizonSeconds` остаётся правилом для добранного
+    /// акта: за горизонт выпускаем только голодный акт и только до этого потолка.
+    static let chainRestartHorizonSeconds: Double = 1_200.0
+    /// Метраж клипа, на который спроектирован бюджет акта: из него считается потолок числа
+    /// доборок за проход. Цикл всё равно останавливается на 95% бюджета, поэтому константа
+    /// — не «длина ряда», а гарантия, что бюджет физически можно добрать: на живом кеше
+    /// 2026-10-18 фиксированные 6 доборок дали акт II 145с из 257с бюджета (клипы по ~20с
+    /// из-за разреженной речи), то есть потолок числа сцен, а не материала.
+    static let chainSceneTargetSeconds: Double = 20.0
+    /// Предел расширения границы клипа при привязке к границе предложения (секунды от сырого
+    /// конца). Без него `maxAllowedDuration = targetDuration × 2.2` ≈ 132с позволял привязке
+    /// дотянуть клип до 104.8с @14% речи.
+    static let maxBoundaryExtensionSeconds: Double = 10.0
+    /// Пол длительности клипа — ОДИН на проект: его требует меню акта, цепочка и привязка
+    /// границ в EssaySceneExpander. Разные литералы (10/12/15) рождали клип, прошедший гейт
+    /// меню и отвергнутый позже по длительности.
+    public static let minSceneSeconds: Double = 12.0
+    /// Окно tie-breakа цепочки: среди кандидатов, не дальше этого числа очков от лучшего,
+    /// выбирается стартующий ближе к якорю — разброс не растёт ради +10 очков скора.
+    static let chainScoreTolerancePoints: Double = 40.0
+    /// Если привязка границ провалила покрытие ниже этой доли ПОРОГА (а не ниже нуля),
+    /// берётся сырой диапазон: клип не имеет права разрастаться в тишину.
+    static let boundaryCoverageRevertRatio: Double = 0.5
 
     func buildArc(
         from transcript: Transcript,
@@ -61,6 +105,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             actType: .hook,
             chainCeiling: chainCeiling,
             cultMoments: cultMoments,
+            minSpeechCoverage: Self.minClipSpeechCoverage,
             bestScore: &selectionScore
         )
         usedRanges.append(contentsOf: act1Segs)
@@ -79,6 +124,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             actType: .downfall,
             chainCeiling: chainCeiling,
             cultMoments: cultMoments,
+            minSpeechCoverage: Self.minClipSpeechCoverage,
             bestScore: &selectionScore
         )
         usedRanges.append(contentsOf: act2Segs)
@@ -97,6 +143,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             actType: .struggle,
             chainCeiling: chainCeiling,
             cultMoments: cultMoments,
+            minSpeechCoverage: Self.minClipSpeechCoverage,
             bestScore: &selectionScore
         )
         usedRanges.append(contentsOf: act3Segs)
@@ -104,7 +151,9 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
 
         // Безмолвные культовые финалы (якорь по позиции): клипы 20-50с прикрепляются
         // в самый хвост акта 4 напрямую, минуя отбор по диалоговой плотности — там нет
-        // диалогов для скоринга. Бюджет акта уменьшаем ЗАРАНЕЕ, чтобы суммарный
+        // диалогов для скоринга. Это же единственный путь, где гейт речи (`minClipSpeechCoverage`)
+        // не действует: молчание там намеренное и ограничено терминальным клипом (D17).
+        // Бюджет акта уменьшаем ЗАРАНЕЕ, чтобы суммарный
         // хронометраж не перелетал целевой.
         let terminalCandidates = Self.terminalCandidates(from: cultMoments)
         let terminalClipTotal = terminalCandidates.reduce(0.0) { $0 + $1.clip.duration }
@@ -123,6 +172,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             actType: .catharsis,
             chainCeiling: chainCeiling,
             cultMoments: cultMoments,
+            minSpeechCoverage: Self.minClipSpeechCoverage,
             bestScore: &selectionScore
         )
         usedRanges.append(contentsOf: act4Segs)
@@ -171,7 +221,9 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
     /// Меню кандидатов-сцен окна акта: лучшие непересекающиеся окна скорера.
     /// Каждая выбранная сцена уходит в локальную копию usedRanges — следующая
     /// итерация её исключает (буфер 25с зашит в скорер). Стоп по пустому
-    /// результату, слишком короткой сцене (<10с) или исчерпании maxCandidates.
+    /// результату, слишком короткой сцене (< `minSceneSeconds`) или исчерпании
+    /// maxCandidates.
+    /// Пол речи — `minClipSpeechCoverage`: молчаливые шоты не должны доходить до LLM.
     public func candidateSceneMenu(
         from segments: [TranscriptSegment],
         in window: ClosedRange<Double>,
@@ -197,8 +249,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                 actType: actType,
                 allowChaining: false,
                 chainCeiling: .infinity,
-                minRangeDuration: 12.0,
                 cultMoments: cultMoments,
+                minSpeechCoverage: Self.minClipSpeechCoverage,
                 bestScore: &sceneScore
             )
             guard let scene = picked.first, scene.duration >= 10.0 else { break }
@@ -217,7 +269,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
 
     /// Эвристический результат одного акта (существующее поведение с цепочкой) —
     /// фолбэк акта для EssayDirectorService, когда LLM-композиция не дала сцен.
-    /// Форма вызова повторяет per-act вызов из buildArc.
+    /// Форма вызова повторяет per-act вызов из buildArc. Порог речи тот же, что у меню
+    /// и у чейнинга: добор акта не имеет права докупать тишину.
     public func heuristicActSegments(
         from segments: [TranscriptSegment],
         in window: ClosedRange<Double>,
@@ -227,7 +280,8 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         concept: ThematicConcept,
         actType: LongformActType,
         chainCeiling: Double,
-        cultMoments: [CultMoment]
+        cultMoments: [CultMoment],
+        minSpeechCoverage: Double = LongformNarrativeDirector.minClipSpeechCoverage
     ) -> [TimeSegment] {
         var sceneScore: Double = 0.0
         return selectCohesiveSegments(
@@ -241,6 +295,7 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             allowChaining: true,
             chainCeiling: chainCeiling,
             cultMoments: cultMoments,
+            minSpeechCoverage: minSpeechCoverage,
             bestScore: &sceneScore
         )
     }
@@ -268,6 +323,16 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
     /// Выбирает диалоговый фрагмент, семантически соответствующий концепту и драматургии акта.
     /// `bestScore` (inout) возвращает скор лучшей выбранной сцены наружу — хранимого
     /// mutable-состояния под это в классе сознательно нет.
+    /// `minSpeechCoverage` — пол речевого покрытия клипа (гейт стоит рядом с порогом
+    /// длительности и отсекает кандидата `continue`-ом, поэтому меню не живлокируется);
+    /// 0.0 = гейт выключен (так ходят только безмолвные терминальные пути).
+    /// `chainAnchorEnd` — якорь цепочки: среди кандидатов не дальше
+    /// `chainScoreTolerancePoints` от лучшего скора побеждает стартующий ближе к якорю.
+    /// `minRangeDuration` — пол длительности клипа: ЗНАЧЕНИЕ ПО УМОЛЧАНИЮ =
+    /// `minSceneSeconds`, единственный источник правды для меню, цепочки, добора,
+    /// терминального якоря и `EssaySceneExpander` (Z4). Прежний вывод
+    /// `min(20.0, targetDuration × 0.40)` расходился с меню (12.0с) и рождал клипы,
+    /// которые одна ветка пропускала, а другая отвергала.
     private func selectCohesiveSegments(
         from allSegments: [TranscriptSegment],
         in window: ClosedRange<Double>,
@@ -278,8 +343,10 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         actType: LongformActType,
         allowChaining: Bool = true,
         chainCeiling: Double = .infinity,
-        minRangeDuration: Double? = nil,
+        minRangeDuration: Double = LongformNarrativeDirector.minSceneSeconds,
         cultMoments: [CultMoment] = [],
+        minSpeechCoverage: Double = 0.0,
+        chainAnchorEnd: Double? = nil,
         bestScore: inout Double
     ) -> [TimeSegment] {
         // Калибровка против существующего множителя ×50 тематических очков:
@@ -295,8 +362,17 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             if !allowChaining {
                 return []
             }
-            let start = max(window.lowerBound, minStartTime)
-            return [TimeSegment(start: start, end: start + targetDuration)]
+            // Синтетический молчаливый блок запрещён: раньше этот путь печатал
+            // `TimeSegment(start:, start + targetDuration)` и засчитывал 124.8с @2% речи
+            // в бюджет акта. Акт остаётся недобранным — об этом одна notice с числами.
+            let tail = window.upperBound > max(window.lowerBound, minStartTime)
+                ? TranscriptMetrics.coverage(segments: allSegments,
+                                             in: max(window.lowerBound, minStartTime) ... window.upperBound)
+                : 0.0
+            logUnfilledAct(actType: actType, window: window, minStartTime: minStartTime,
+                           targetDuration: targetDuration, segmentsInWindow: 0, windowCoverage: tail,
+                           minSpeechCoverage: minSpeechCoverage, rejectedByGate: 0)
+            return []
         }
 
         let thematicKeywords = Self.extractThematicKeywords(for: concept)
@@ -304,8 +380,10 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         let coreWord = concept.word.lowercased()
         let cultStems = cultQuoteStems(for: cultMoments)
 
-        var bestStartIdx = -1
-        var bestLength = 0
+        // Все кандидаты, прошедшие гейты, собираются в список: финальный выбор цепочки
+        // обязан учитывать не только скор, но и близость к уже смонтированному материалу.
+        var scored: [ScoredScene] = []
+        var rejectedBySpeechGate = 0
         bestScore = -Double.greatestFiniteMagnitude
 
         for i in 0..<candidates.count {
@@ -472,17 +550,32 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                 continue
             }
 
-            let relaxedMinDuration = minRangeDuration ?? min(20.0, targetDuration * 0.40)
             let minAllowedDur: Double
             if actType == .catharsis {
-                // Если фраза несет высший катарсис, допускаем лаконичный афоризм от 5.0с
-                minAllowedDur = thoughtEval.isCompleteThought ? 5.0 : relaxedMinDuration
+                // Если фраза несет высший катарсис, допускаем лаконичный афоризм от 5.0с.
+                // Исключение ОБЩЕЕ для меню и цепочки (одна функция — один пол), поэтому
+                // «короткий афоризм акта IV» не является расхождением путей из Z4.
+                minAllowedDur = thoughtEval.isCompleteThought ? 5.0 : minRangeDuration
             } else {
-                minAllowedDur = relaxedMinDuration
+                minAllowedDur = minRangeDuration
             }
             guard currDur >= minAllowedDur else { continue }
 
             let candidateRange = TimeSegment(start: candidates[i].start, end: candidates[j - 1].end)
+
+            // Гейт речевого покрытия клипа стоит рядом с порогом длительности и снимает
+            // кандидата continue-ом по i: меню от этого не живлокируется (у цикла вызова
+            // жёсткий потолок maxCandidates, а consumedRanges растёт только на принятых
+            // сценах), но молчаливый шот больше не доходит ни до LLM, ни до монтажа.
+            if minSpeechCoverage > 0 {
+                let coverage = TranscriptMetrics.coverage(segments: allSegments,
+                                                          in: candidateRange.start ... candidateRange.end)
+                if coverage < minSpeechCoverage {
+                    rejectedBySpeechGate += 1
+                    continue
+                }
+            }
+
             if overlapsAny(range: candidateRange, in: usedRanges) {
                 continue
             }
@@ -530,27 +623,42 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                 - (Double(fillerCount) * 6.0)
                 + (durationFillRatio * 60.0)
 
-            if score > bestScore {
-                bestScore = score
-                bestStartIdx = i
-                bestLength = j - i
-            }
+            scored.append(ScoredScene(score: score,
+                                      startIndex: i,
+                                      length: j - i,
+                                      startSeconds: candidates[i].start))
         }
 
-        guard bestStartIdx >= 0 else {
+        guard let chosen = Self.pickSelected(from: scored,
+                                             anchorEnd: chainAnchorEnd,
+                                             tolerance: Self.chainScoreTolerancePoints) else {
             if !allowChaining {
                 return []
             }
-            let start = max(window.lowerBound, minStartTime)
-            return [TimeSegment(start: start, end: start + targetDuration)]
+            // Синтетический молчаливый блок запрещён (см. пустое окно выше): недобранный
+            // акт честнее блока на весь бюджет из тишины. Одна notice с числами — и пустой результат.
+            logUnfilledAct(actType: actType, window: window, minStartTime: minStartTime,
+                           targetDuration: targetDuration, segmentsInWindow: candidates.count,
+                           windowCoverage: TranscriptMetrics.coverage(segments: candidates,
+                                                                      in: window),
+                           minSpeechCoverage: minSpeechCoverage,
+                           rejectedByGate: rejectedBySpeechGate)
+            return []
         }
+        bestScore = chosen.score
 
-        let slice = candidates[bestStartIdx..<(min(bestStartIdx + max(bestLength, 1), candidates.count))]
+        let slice = candidates[chosen.startIndex..<min(chosen.startIndex + max(chosen.length, 1), candidates.count)]
         guard let first = slice.first, let last = slice.last else {
             if !allowChaining {
                 return []
             }
-            return [TimeSegment(start: window.lowerBound, end: window.lowerBound + targetDuration)]
+            logUnfilledAct(actType: actType, window: window, minStartTime: minStartTime,
+                           targetDuration: targetDuration, segmentsInWindow: candidates.count,
+                           windowCoverage: TranscriptMetrics.coverage(segments: candidates,
+                                                                      in: window),
+                           minSpeechCoverage: minSpeechCoverage,
+                           rejectedByGate: rejectedBySpeechGate)
+            return []
         }
 
         let isAct1 = (actType == .hook)
@@ -568,7 +676,11 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             headPadding: headPadding,
             tailPadding: tailPadding,
             minSegmentDuration: minSegmentDuration,
-            maxShortsDuration: maxSceneDuration
+            maxShortsDuration: maxSceneDuration,
+            // Привязка границы обязана оставаться возле сырого диапазона сцены: в longform
+            // maxAllowedDuration = targetDuration × 2.2 ≈ 132с, и без этого капа снап имел
+            // право дотянуть конец клипа через всю тишину фильма (замер: 104.8с @14% речи).
+            maxExtensionSeconds: Self.maxBoundaryExtensionSeconds
         )
 
         let refined = detector.refineSceneBoundary(
@@ -577,113 +689,207 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
             in: allSegments
         )
 
-        var resultSegments = [refined]
+        // Привязка не имеет права разрастаться в тишину: если рафинированный диапазон дал
+        // меньше половины ПОРОГА речи, берём сырой диапазон сцены (rawRange сам удлинён до
+        // first.start + minSegmentDuration, то есть коротким он не станет).
+        var sceneRange = refined
+        if minSpeechCoverage > 0 {
+            let refinedCoverage = TranscriptMetrics.coverage(segments: allSegments,
+                                                             in: refined.start ... refined.end)
+            let revertFloor = Self.boundaryCoverageRevertRatio * minSpeechCoverage
+            if refinedCoverage < revertFloor {
+                let rawCoverage = TranscriptMetrics.coverage(segments: allSegments,
+                                                             in: rawRange.start ... rawRange.end)
+                Self.logger.notice("привязка границ акта «\(actType.rawValue, privacy: .public)» разросла клип \(Int(refined.duration), privacy: .public)с (\(Int(refined.start), privacy: .public)–\(Int(refined.end), privacy: .public)с) до речи \(Int(refinedCoverage * 100), privacy: .public)% ниже половины порога \(Int(revertFloor * 100), privacy: .public)% — откат на сырой диапазон \(Int(rawRange.start), privacy: .public)–\(Int(rawRange.end), privacy: .public)с (речь \(Int(rawCoverage * 100), privacy: .public)%)")
+                sceneRange = rawRange
+            }
+            // Пол проверяется по ОТПУСКАЕМОМУ диапазону: гейт в цикле скоринга мерил сырую
+            // сцену, а паддинги и привязка вправе дотянуть её в тишину. Ниже пола клип не
+            // уходит ни в меню, ни в монтаж — недобранный акт честнее молчаливого.
+            let finalCoverage = TranscriptMetrics.coverage(segments: allSegments,
+                                                           in: sceneRange.start ... sceneRange.end)
+            if finalCoverage < minSpeechCoverage {
+                logUnfilledAct(actType: actType, window: window, minStartTime: minStartTime,
+                               targetDuration: targetDuration, segmentsInWindow: candidates.count,
+                               windowCoverage: TranscriptMetrics.coverage(segments: candidates,
+                                                                          in: window),
+                               minSpeechCoverage: minSpeechCoverage,
+                               rejectedByGate: rejectedBySpeechGate)
+                return []
+            }
+        }
+
+        var resultSegments = [sceneRange]
 
         // Мульти-сценный монтаж для всех актов («нарезка из нескольких сцен, соединённая фейдами»):
-        // пока суммарный хронометраж акта меньше ~95% бюджета, дополняем его лучшими свободными сценами
-        // — максимум 6 дополнительных сцен. Минимальная дистанция 45 секунд исключает взятие реплик
-        // из той же самой сцены фильма, а usedRanges + overlapsAny (буфер 25с) исключают дубли
-        // и наложения между актами.
+        // пока суммарный хронометраж акта меньше ~95% бюджета, дополняем его лучшими свободными
+        // сценами — до потолка `chainSceneTargetSeconds` на бюджет. Минимальная дистанция 45с
+        // исключает взятие реплик из той же самой сцены фильма, а usedRanges + overlapsAny
+        // (буфер 25с) исключают дубли и наложения между актами.
         // Акт 1: дополнительные сцены идут ПОСЛЕ спокойного пролога; Акт 4: строго ДО финала,
         // чтобы последний сегмент всегда оставался завершенной мыслью (путь ThoughtCompletionScorer).
+        //
+        // Направление добора. Цепочка раньше ходила ТОЛЬКО вперёд от конца смонтированного,
+        // поэтому якорная сцена в конце окна акта съедала весь акт: трассировка живого прогона
+        // 2026-10-18 (окно акта II 1469–5879с, 219с речи) — якорь 4984с, два шага вперёд, упёрся
+        // в 5879с, недобор 68%; акт III — якорь 8014с при окне 5822–8035с, недобор 93%. Весь
+        // материал ДО якоря оставался недостижимым. Теперь голодный акт, упершись в передний
+        // горизонт, добирает сценy НАЗАД — в тех же границах окна акта и том же горизонте hops.
+        // Хронология не страдает: назад вставляется в начало ряда, вперёд — в конец, а за границы
+        // окна акта выход по-прежнему запрещён (разброс клипов важнее недобора бюджета).
         if allowChaining {
             let chainSpacing: Double = 45.0
-            let maxAdditionalScenes = 6
-            let minChainSceneDuration = 12.0
+            let maxAdditionalScenes = max(6, Int(ceil(targetDuration / Self.chainSceneTargetSeconds)))
+            let minChainSceneDuration = Self.minSceneSeconds
             var extendedUsed = usedRanges
-            extendedUsed.append(refined)
+            extendedUsed.append(sceneRange)
 
-            for _ in 0..<maxAdditionalScenes {
-                let currentTotal = resultSegments.reduce(0.0) { $0 + $1.duration }
-                guard currentTotal < (targetDuration * 0.95) else { break }
-
-                let remainingBudget = max(targetDuration - currentTotal, minChainSceneDuration)
-                let chainMinStartTime: Double
-                let chainLower: Double
-                var chainUpper: Double
-                if isAct4 {
-                    // Сцены-предвестники перед финалом: кандидат обязан начаться не позже начала финала,
-                    // от наложения на финал защищает overlapsAny (буфер 25с) внутри рекурсивного отбора
-                    let currentFirstStart = resultSegments.map(\.start).min() ?? refined.start
-                    chainMinStartTime = window.lowerBound
-                    chainLower = window.lowerBound
-                    chainUpper = max(window.lowerBound, min(window.upperBound, currentFirstStart))
-                } else {
-                    let currentLastEnd = resultSegments.map(\.end).max() ?? refined.end
-                    chainMinStartTime = currentLastEnd + chainSpacing
-                    // Горизонт поиска следует за цепочкой вглубь фильма: при редких репликах следующая
-                    // сцена может начинаться за пределами исходного окна акта (не дальше бюджета акта
-                    // вперёд). Хронологию актов обеспечивают динамические окна последующих актов,
-                    // а от наложений — usedRanges с буфером 25с.
-                    chainLower = window.lowerBound
-                    chainUpper = min(
-                        max(window.upperBound, currentLastEnd + max(3.0 * chainSpacing, targetDuration)),
-                        max(window.lowerBound, chainCeiling)
-                    )
+            /// Одна попытка добора сцены в заданной полосе: сначала неиспользованный
+            /// культовый момент, затем лучший скор; гейты речи и длительности — общие с
+            /// меню. `scene == nil` — в полосе нечего брать; `candidatesEmpty` различает
+            /// «полоса пуста» (число в деградации говорит про горизонт) и «всё не прошло
+            /// гейты», а `nearestBeyondStart` — старт ближайшего кандидата за полосой.
+            func chainHop(lower: Double, upper: Double, minStart: Double,
+                          anchor: Double, budget: Double)
+            -> (scene: TimeSegment?, candidatesEmpty: Bool, nearestBeyondStart: Double?) {
+                let from = max(lower, minStart)
+                // Вырожденная полоса (якорь упёрся в край окна / `chainCeiling`) — это не
+                // диапазон, а «искать негде»: ClosedRange с lowerBound > upperBound рушит
+                // процесс fatalError-ом.
+                guard from <= upper else {
+                    let nearest = allSegments.first(where: { $0.start >= from })?.start
+                    return (nil, true, nearest)
                 }
-
-                var chainCandidates = allSegments.filter {
-                    $0.start >= max(chainLower, chainMinStartTime) && $0.start <= chainUpper
+                let band = from ... upper
+                let chainCandidates = allSegments.filter {
+                    $0.start >= band.lowerBound && $0.start <= band.upperBound
                 }
-                // Если рядом с цепочкой связная речь закончилась, а бюджет акта не набран
-                // (разреженный хвост фильма) — расширяем горизонт ещё на 1-2 бюджета акта
-                var horizonRetries = 0
-                while chainCandidates.isEmpty, !isAct4, horizonRetries < 2 {
-                    horizonRetries += 1
-                    let currentLastEnd = resultSegments.map(\.end).max() ?? refined.end
-                    chainUpper = min(
-                        max(window.upperBound, currentLastEnd + max(3.0 * chainSpacing, targetDuration)
-                            + Double(horizonRetries) * targetDuration),
-                        max(window.lowerBound, chainCeiling)
-                    )
-                    chainCandidates = allSegments.filter {
-                        $0.start >= max(chainLower, chainMinStartTime) && $0.start <= chainUpper
-                    }
+                guard !chainCandidates.isEmpty else {
+                    let nearest = allSegments.first(where: {
+                        $0.start >= band.lowerBound && $0.start > band.upperBound
+                    })?.start
+                    return (nil, true, nearest)
                 }
-                guard !chainCandidates.isEmpty else { break }
-
-                // Первый проход цепочки: неиспользованная сцена, пересекающая подтверждённый
-                // культовый момент (дистанция 45с и буфер overlapsAny действуют через chainMinStartTime
-                // и extendedUsed) — приоритет перед общим проходом по лучшему скору
                 if let cultScene = nextCultScene(
                     among: chainCandidates,
                     moments: cultMoments,
                     used: extendedUsed,
                     minDuration: minChainSceneDuration,
-                    remainingBudget: remainingBudget,
-                    maxDuration: remainingBudget * 2.2
+                    remainingBudget: budget,
+                    maxDuration: budget * 2.2,
+                    allSegments: allSegments,
+                    minSpeechCoverage: minSpeechCoverage
                 ) {
-                    if isAct4 {
-                        resultSegments.insert(cultScene, at: 0)
-                    } else {
-                        resultSegments.append(cultScene)
-                    }
-                    extendedUsed.append(cultScene)
-                    continue
+                    return (cultScene, false, nil)
                 }
-
-                // Отдельный приёмник скора: скор внешней (лучшей) сцены акта
-                // не должен затираться скором сцены-добавки цепочки
                 var chainedSceneScore: Double = 0.0
                 let additionalSegments = selectCohesiveSegments(
                     from: allSegments,
-                    in: chainLower ... chainUpper,
-                    minStartTime: chainMinStartTime,
+                    in: band,
+                    minStartTime: minStart,
                     usedRanges: extendedUsed,
-                    targetDuration: remainingBudget,
+                    targetDuration: budget,
                     concept: concept,
                     actType: actType,
                     allowChaining: false,
                     chainCeiling: chainCeiling,
                     minRangeDuration: minChainSceneDuration,
                     cultMoments: cultMoments,
+                    minSpeechCoverage: minSpeechCoverage,
+                    chainAnchorEnd: anchor,
                     bestScore: &chainedSceneScore
                 )
-                guard let next = additionalSegments.first, next.duration >= minChainSceneDuration, !overlapsAny(range: next, in: extendedUsed) else {
+                guard let next = additionalSegments.first,
+                      next.duration >= minChainSceneDuration,
+                      !overlapsAny(range: next, in: extendedUsed) else { return (nil, false, nil) }
+                return (next, false, nil)
+            }
+
+            for _ in 0..<maxAdditionalScenes {
+                let currentTotal = resultSegments.reduce(0.0) { $0 + $1.duration }
+                guard currentTotal < (targetDuration * 0.95) else { break }
+
+                let remainingBudget = max(targetDuration - currentTotal, minChainSceneDuration)
+                let firstStart = resultSegments.map(\.start).min() ?? sceneRange.start
+                let lastEnd = resultSegments.map(\.end).max() ?? sceneRange.end
+                // Голодному акту разрешён один длинный прыжок (см. константы): на фильме
+                // с островами речи по 60с строгий горизонт собирает акт из одной сцены.
+                let underFilled = currentTotal < targetDuration * Self.chainRestartFillFloor
+                let hopHorizon = underFilled
+                    ? max(Self.chainHorizonSeconds, Self.chainRestartHorizonSeconds)
+                    : Self.chainHorizonSeconds
+                let deficit = targetDuration > 0
+                    ? max(0, 100 - Int((currentTotal / targetDuration * 100).rounded()))
+                    : 0
+
+                var picked: (segment: TimeSegment, before: Bool)?
+                var forwardBandEmpty = false
+                var forwardNearestStart: Double?
+                var triedBackward = false
+
+                if isAct4 {
+                    // Финал акта IV — хвост ряда; предвестники добираются только НАЗАД,
+                    // на всю ширину окна акта (верхняя граница — начало уже смонтированного).
+                    let upper = max(window.lowerBound, min(window.upperBound, firstStart))
+                    let hop = chainHop(lower: window.lowerBound, upper: upper,
+                                       minStart: window.lowerBound, anchor: firstStart,
+                                       budget: remainingBudget)
+                    if let scene = hop.scene { picked = (scene, true) }
+                } else {
+                    // Вперёд: следующая сцена обязана начаться не дальше `hopHorizon` от конца
+                    // уже смонтированного и не позже окна акта / `chainCeiling`.
+                    let forwardMinStart = lastEnd + chainSpacing
+                    let forwardUpper = max(
+                        window.lowerBound,
+                        min(min(window.upperBound, lastEnd + hopHorizon),
+                            max(window.lowerBound, chainCeiling))
+                    )
+                    let hop = chainHop(lower: window.lowerBound, upper: forwardUpper,
+                                       minStart: forwardMinStart, anchor: lastEnd,
+                                       budget: remainingBudget)
+                    if let scene = hop.scene {
+                        picked = (scene, false)
+                    } else {
+                        forwardBandEmpty = hop.candidatesEmpty
+                        forwardNearestStart = hop.nearestBeyondStart
+                        // Перед исчерпан — тот же горизонт, но НАЗАД от начала ряда: материал
+                        // до якоря иначе недостижим, и акт недобирает 90% бюджета.
+                        let backUpper = firstStart - chainSpacing
+                        let backLower = max(window.lowerBound, firstStart - hopHorizon)
+                        triedBackward = backLower <= backUpper
+                        if triedBackward {
+                            let back = chainHop(lower: backLower, upper: backUpper,
+                                                minStart: backLower, anchor: firstStart,
+                                                budget: remainingBudget)
+                            if let scene = back.scene { picked = (scene, true) }
+                        }
+                    }
+                }
+
+                guard let next = picked?.segment else {
+                    // Обе полосы пусты или всё в них не прошло гейты — цепочка остановлена,
+                    // акт остаётся недобранным. Синтетика из тишины запрещена.
+                    let reachSeconds = isAct4 ? max(0, firstStart - window.lowerBound) : hopHorizon
+                    let anchor = isAct4 ? firstStart : lastEnd
+                    let reason: String
+                    if forwardBandEmpty, let forwardNearestStart {
+                        reason = Self.chainStopNotice(anchor: anchor,
+                                                      nearestStart: forwardNearestStart,
+                                                      horizon: reachSeconds,
+                                                      deficitPercent: deficit)
+                    } else {
+                        reason = Self.chainExhaustedNotice(anchor: anchor,
+                                                           horizon: reachSeconds,
+                                                           deficitPercent: deficit)
+                    }
+                    let notice = (!isAct4 && triedBackward)
+                        ? reason + " (исследованы перед и зад ряда акта)"
+                        : reason
+                    Self.logger.notice("\(notice, privacy: .public)")
                     break
                 }
-                if isAct4 {
-                    // Хронологический порядок: предвестники вставляются перед финалом
+                if picked!.before {
+                    // Хронологический порядок: сцена раньше всего ряда вставляется в начало
                     resultSegments.insert(next, at: 0)
                 } else {
                     resultSegments.append(next)
@@ -693,6 +899,96 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
         }
 
         return resultSegments
+    }
+
+    // MARK: - Выбор победителя и деградационные notice отбора
+
+    /// Кандидат, прошедший все гейты отбора: скор плюс позиция в массиве сегментов окна
+    /// и абсолютный старт в секундах — старт нужен tie-breakу цепочки по близости к якорю.
+    struct ScoredScene {
+        let score: Double
+        let startIndex: Int
+        let length: Int
+        let startSeconds: Double
+    }
+
+    /// Выбор победителя среди кандидатов, прошедших гейты длительности, речи и наложений.
+    /// Без якоря (меню акта, одиночные проходы) — первый строгий максимум, как раньше.
+    /// С якорем цепочки — среди кандидатов не дальше `tolerance` очков от лучшего скора
+    /// побеждает стартующий ближе к якорю: +10 очков скора не покупают разброс в 500с.
+    static func pickSelected(from scored: [ScoredScene],
+                            anchorEnd: Double?,
+                            tolerance: Double) -> ScoredScene? {
+        guard let top = scored.map(\.score).max() else { return nil }
+        guard let anchorEnd else {
+            return scored.first(where: { $0.score == top })
+        }
+        let contenders = scored.filter { $0.score >= top - tolerance }
+        return contenders.min { lhs, rhs in
+            let distanceL = abs(lhs.startSeconds - anchorEnd)
+            let distanceR = abs(rhs.startSeconds - anchorEnd)
+            if distanceL != distanceR { return distanceL < distanceR }
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.startIndex < rhs.startIndex
+        }
+    }
+
+    /// Единственная notice недобранного акта. Синтетический молчаливый блок запрещён,
+    /// поэтому акт возвращается пустым — текст обязан называть реальные причины.
+    static func unfilledActNotice(actType: LongformActType,
+                                  window: ClosedRange<Double>,
+                                  minStartTime: Double,
+                                  segmentsInWindow: Int,
+                                  windowCoverage: Double,
+                                  targetDuration: Double,
+                                  minSpeechCoverage: Double,
+                                  rejectedByGate: Int) -> String {
+        "акт «\(actType.rawValue)» не добран: окно \(Int(window.lowerBound))–\(Int(window.upperBound))с "
+            + "с стартом не раньше \(Int(minStartTime))с, сегментов \(segmentsInWindow), "
+            + "речь окна \(Int(windowCoverage * 100))%, порог речи \(Int(minSpeechCoverage * 100))%, "
+            + "гейт отсеял \(rejectedByGate) кандидатов, бюджет \(Int(targetDuration))с не покрыт — "
+            + "синтетический молчаливый блок запрещён"
+    }
+
+    /// Остановка цепочки по горизонту: ближайший кандидат дальше `horizon` от якоря.
+    static func chainStopNotice(anchor: Double,
+                                nearestStart: Double?,
+                                horizon: Double,
+                                deficitPercent: Int) -> String {
+        guard let nearestStart else {
+            return "цепочка остановлена: после \(Int(anchor))с кандидатов за горизонтом \(Int(horizon))с нет, "
+                + "недобор \(deficitPercent)%"
+        }
+        let gap = max(0.0, nearestStart - anchor)
+        return "цепочка остановлена: ближайший кандидат через \(Int(gap))с > горизонта \(Int(horizon))с, "
+            + "недобор \(deficitPercent)%"
+    }
+
+    /// Цепочка остановлена, хотя кандидаты в горизонте были: весь материал в нём не прошёл
+    /// гейты длительности/речи/наложений. Отдельный случай — отдельная notice.
+    static func chainExhaustedNotice(anchor: Double, horizon: Double, deficitPercent: Int) -> String {
+        "цепочка остановлена: в горизонте \(Int(horizon))с от \(Int(anchor))с материал не прошёл "
+            + "гейты речи и длительности, недобор \(deficitPercent)%"
+    }
+
+    /// Печатает `unfilledActNotice` ровно один раз на недобранный акт/окно.
+    private func logUnfilledAct(actType: LongformActType,
+                               window: ClosedRange<Double>,
+                               minStartTime: Double,
+                               targetDuration: Double,
+                               segmentsInWindow: Int,
+                               windowCoverage: Double,
+                               minSpeechCoverage: Double,
+                               rejectedByGate: Int) {
+        let reason = Self.unfilledActNotice(actType: actType,
+                                            window: window,
+                                            minStartTime: minStartTime,
+                                            segmentsInWindow: segmentsInWindow,
+                                            windowCoverage: windowCoverage,
+                                            targetDuration: targetDuration,
+                                            minSpeechCoverage: minSpeechCoverage,
+                                            rejectedByGate: rejectedByGate)
+        Self.logger.notice("\(reason, privacy: .public)")
     }
 
     /// Публичный метод для юнит-тестирования и внешнего выравнивания границ сцен
@@ -733,14 +1029,18 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
     /// если она свободна (overlapsAny с буфером) и укладывается в лимиты цепочки.
     /// Культовым сценам ослабляем порог длительности (≥ max(8с, minDuration/2)):
     /// даже короткая культовая реплика ценнее длинной бытовой сцены. Сцену длиннее
-    /// остатка бюджета акта подрезаем по концу, если после подрезки остаётся ≥12с
+    /// остатка бюджета акта подрезаем по концу, если после подрезки остаётся ≥12с.
+    /// Гейт речи (`minSpeechCoverage`) считается по всему транскрипту (`allSegments`),
+    /// а не по окну-выборке: молчаливая часть кадра обязана оставаться в знаменателе.
     private func nextCultScene(
         among candidates: [TranscriptSegment],
         moments: [CultMoment],
         used: [TimeSegment],
         minDuration: Double,
         remainingBudget: Double,
-        maxDuration: Double
+        maxDuration: Double,
+        allSegments: [TranscriptSegment],
+        minSpeechCoverage: Double
     ) -> TimeSegment? {
         let cultMinDuration = max(8.0, minDuration / 2.0)
         for moment in moments {
@@ -754,6 +1054,11 @@ final class LongformNarrativeDirector: LongformNarrativeDirecting, Sendable {
                 scene = trimmed
             }
             guard scene.duration >= cultMinDuration, !overlapsAny(range: scene, in: used) else { continue }
+            if minSpeechCoverage > 0 {
+                let coverage = TranscriptMetrics.coverage(segments: allSegments,
+                                                          in: scene.start ... scene.end)
+                if coverage < minSpeechCoverage { continue }
+            }
             return scene
         }
         return nil

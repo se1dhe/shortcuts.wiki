@@ -49,7 +49,14 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
     var cultMoments: [CultMoment]
     /// Интро-реплика, подтверждённая поиском по транскрипту (дословная строка фильма).
     /// nil — на карточке показывается тезис эссе без кавычек, никогда выдуманная «цитата».
+    /// Назначение поля — описание YouTube (`LongformMetadataGenerator`), где дословная
+    /// реплика честна; экран уже показывает `introThesis` (переезд завершён, Batch 2 в дереве).
     var introQuote: String?
+    /// Интро-тезис: центральная мысль эссе — короткая философская формулировка для экрана.
+    /// Парафраз РАЗРЕШЁН (пользовательский вердикт), но строка обязана опираться на
+    /// собранный монтаж и нести лексику темы: гейты в `EssayTextGroundingService.checkIntroThesis`,
+    /// деградация без LLM — `fallbackIntroThesis` (тезис концепта, никогда не выдумка).
+    var introThesis: String?
     /// Интервалы без осмысленной речи (безмолвный финал): субтитры внутри них не сжигаются.
     var wordlessSpans: [TimeSegment]
     /// Тексты актов собраны из реального монтажа: повторный перерендер их не переписывает
@@ -66,7 +73,7 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, movieTitle, concept, acts, summary, mood, cultMoments
-        case introQuote, wordlessSpans, textsGrounded
+        case introQuote, introThesis, wordlessSpans, textsGrounded
     }
 
     init(
@@ -78,6 +85,7 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
         mood: String = "dramatic",
         cultMoments: [CultMoment] = [],
         introQuote: String? = nil,
+        introThesis: String? = nil,
         wordlessSpans: [TimeSegment] = [],
         textsGrounded: Bool = false
     ) {
@@ -89,6 +97,7 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
         self.mood = mood
         self.cultMoments = cultMoments
         self.introQuote = introQuote
+        self.introThesis = introThesis
         self.wordlessSpans = wordlessSpans
         self.textsGrounded = textsGrounded
     }
@@ -103,6 +112,8 @@ struct LongformNarrativeArc: Codable, Identifiable, Equatable, Sendable {
         mood = try container.decode(String.self, forKey: .mood)
         cultMoments = try container.decodeIfPresent([CultMoment].self, forKey: .cultMoments) ?? []
         introQuote = try container.decodeIfPresent(String.self, forKey: .introQuote)
+        // легаси-арки до появления тезиса читаются так же снисходительно, как до introQuote
+        introThesis = try container.decodeIfPresent(String.self, forKey: .introThesis)
         wordlessSpans = try container.decodeIfPresent([TimeSegment].self, forKey: .wordlessSpans) ?? []
         textsGrounded = try container.decodeIfPresent(Bool.self, forKey: .textsGrounded) ?? false
     }

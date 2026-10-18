@@ -11,14 +11,19 @@ struct EssayActCompositionServiceTests {
         FilmBeat(name: name, positionPercentStart: s, positionPercentEnd: e, oneLine: "Сцена")
     }
 
+    /// Кандидат меню: `coverage` — доля хронометража, покрытая речью. Дефолт 0.9 осознанный:
+    /// настоящий кандидат всегда выше речевого пола (0.35), а тест молчаливых шотов обязан
+    /// передавать значение явно, иначе проверка гейта превращается в проверку дефолта.
     private func candidate(_ id: Int, _ start: Double, _ end: Double,
                            score: Double = 50, cult: [Int] = [], isCult: Bool = false,
+                           coverage: Double = 0.9,
                            preview: String = "Текст сцены.") -> SceneCandidate {
         SceneCandidate(
             id: id,
             range: TimeSegment(start: start, end: end),
             duration: end - start,
             wordsPerSecond: 1.4,
+            speechCoverage: coverage,
             preview: preview,
             cultMomentIndexes: cult,
             score: score,
@@ -156,7 +161,7 @@ struct EssayActCompositionServiceTests {
 
     // MARK: - serializeMenu
 
-    @Test("меню: формат строк, сл/с, КУЛЬТ-маркеры и секция культ-моментов окна")
+    @Test("меню: формат строк, сл/с, доля речи, КУЛЬТ-маркеры и секция культ-моментов окна")
     func serializeMenuFormat() {
         let candidates = [
             candidate(1, 750, 835, score: 50, preview: "Слушай, правила здесь простые: сначала предлагающий…"),
@@ -170,11 +175,19 @@ struct EssayActCompositionServiceTests {
         let text = EssayActCompositionService.serializeMenu(
             candidates: candidates, cultMoments: moments, actType: .downfall, budget: 250)
         #expect(text.contains("КАНДИДАТЫ СЦЕН (выбирай ТОЛЬКО по id из этого списка):"))
-        #expect(text.contains("[1] [12:30-13:55] (85с, 1.4 сл/с) Слушай, правила здесь простые: сначала предлагающий…"))
-        #expect(text.contains("[2] [15:02-16:10] (68с, 1.4 сл/с) Ты думаешь, что контролируешь игру… КУЛЬТ K1"))
+        #expect(text.contains("[1] [12:30-13:55] (85с, 1.4 сл/с, речь 90%) Слушай, правила здесь простые: сначала предлагающий…"))
+        #expect(text.contains("[2] [15:02-16:10] (68с, 1.4 сл/с, речь 90%) Ты думаешь, что контролируешь игру… КУЛЬТ K1"))
         #expect(text.contains("КУЛЬТОВЫЕ МОМЕНТЫ ОКНА:"))
         #expect(text.contains("K1 «правила игры» — Правила игры — центральная метафора фильма (в кандидате [2])"))
         #expect(text.contains("K2 «иллюзия контроля» — Иллюзия контроля рушится (кандидата в окне нет)"))
+    }
+
+    @Test("меню: тишина видна модели — доля речи печатается числом (B1.6)")
+    func serializeMenuShowsSpeechCoverage() {
+        let silent = candidate(1, 100, 225, coverage: 0.02, preview: "(визуальный проход без реплик)")
+        let text = EssayActCompositionService.serializeMenu(
+            candidates: [silent], cultMoments: [], actType: .struggle, budget: 273)
+        #expect(text.contains("(125с, 1.4 сл/с, речь 2%)"))
     }
 
     @Test("меню: таймкоды HH:MM:SS, когда конец фильма ≥ 3600с")
@@ -334,6 +347,141 @@ struct EssayActCompositionServiceTests {
         #expect(abs((result?.filledPercent ?? 0) - 0.85) < 0.001)
     }
 
+    @Test("validate: добор правила 5 не покупает тишину — кандидат под речевым полом не берётся")
+    func validateTopUpRefusesSilentCandidates() {
+        let candidates = [
+            candidate(1, 100, 160, score: 50),                          // выбрана, 60с, речь 90%
+            candidate(3, 700, 810, score: 55, coverage: 0.10)            // 110с, но 10% речи
+        ]
+        let result = EssayActCompositionService.validate(
+            selection: ActCompositionSelection(orderedSceneIDs: [1], cultMomentIDs: [], tagline: nil),
+            candidates: candidates, cultMoments: [], budget: 200, actType: .downfall)
+        // без гейда добор взял бы [3] и закрыл бюджет 85% — молчаливый шот в эссе тише,
+        // чем честный недобор
+        #expect(result?.segments == [TimeSegment(start: 100, end: 160)])
+        #expect(abs((result?.filledPercent ?? 0) - 0.3) < 0.001)
+    }
+
+    // MARK: - Правило 10 (разброс) и правило 11 (тема)
+
+    @Test("правило 10: разрыв > 240с снимает поздний клип, когда акт остаётся ≥ 85%")
+    func dropScatteredScenesDropsAndKeepsByBudget() {
+        let scenes = [
+            candidate(1, 100, 160),     // 60с
+            candidate(2, 500, 560),     // разрыв 340с > предела
+            candidate(3, 700, 760)      // разрыв 140с — легален
+        ]
+        // бюджет 130: минимум 110.5с. Снятие [2] оставляет 120с ⇒ снятие легально;
+        // после него [3] стоит через 540с от [1], но снятие [3] дало бы 60с ⇒ только лог.
+        let result = EssayActCompositionService.dropScatteredScenes(scenes, budget: 130, actType: .struggle)
+        #expect(result.kept.map(\.id) == [1, 3])
+        #expect(result.dropped == 1)
+        #expect(result.notices.count == 2)
+        #expect(result.notices[0].contains("разрыв 340с > предела 240с"))
+        #expect(result.notices[0].contains("кандидат [2] 500–560с снят"))
+        #expect(result.notices[1].contains("разрыв 540с"))
+        #expect(result.notices[1].contains("оставлен"))
+    }
+
+    @Test("правило 10: финал акта 4 не снимается, одиночный и пустой вход не трогаются")
+    func dropScatteredScenesProtectsFinaleAndDegenerateInputs() {
+        let withFinale = [candidate(1, 100, 160), candidate(2, 3000, 3060)]
+        // акт IV: [2] — закреплённый финал правила 6, снимать его нельзя; тело = [[1]] без пар
+        let protected = EssayActCompositionService.dropScatteredScenes(withFinale, budget: 130, actType: .catharsis)
+        #expect(protected.kept.map(\.id) == [1, 2])
+        #expect(protected.dropped == 0)
+        #expect(protected.notices.isEmpty)
+
+        // одиночный клип и пустой вход — правило не действует
+        #expect(EssayActCompositionService.dropScatteredScenes([candidate(1, 100, 200)],
+                                                               budget: 100,
+                                                               actType: .hook).kept.count == 1)
+        #expect(EssayActCompositionService.dropScatteredScenes([], budget: 100, actType: .hook).kept.isEmpty)
+    }
+
+    @Test("правило 11: лексема темы звучит в < 50% озвученных секунд — снимается самый короткий безтемный клип")
+    func dropOffThemeScenesDropsLeastThematic() {
+        let concept = ThematicConcept(
+            word: "Молот", tagline: "Тег", philosophicalPremise: "Тезис",
+            suggestedTitle: "Хук | «Револьвер»", accentColorHex: "#F5D020")
+        let keywords = LongformNarrativeDirector.extractThematicKeywords(for: concept)
+        let scenes = [
+            candidate(1, 100, 200, preview: "молот"),
+            candidate(2, 250, 350, preview: "дождь ветер"),
+            candidate(3, 400, 460, preview: "туман туман"),
+            candidate(4, 500, 540, preview: "дождь ветер туман")
+        ]
+        // Мера — ДОЛЯ ОЗВУЧЕННЫХ СЕКУНД, где лексема темы встречается ХОТЯ БЫ РАЗ: 100 из 300 ⇒ 33%
+        // < порога 50%. Прежняя доля всех слов темы (52% против порога 60%) на живом фильме не
+        // вычислялась ни для одного акта, поэтому правило не исполнялось вовсе.
+        // Жертва — самый короткий клип без лексем темы [4] (40с): его снятие оставляет 260с при минимуме 255с.
+        let result = EssayActCompositionService.dropOffThemeScenes(scenes, texts: [:], keywords: keywords,
+                                                                   budget: 300, actType: .struggle)
+        #expect(result.kept.map(\.id) == [1, 2, 3])
+        #expect(result.dropped == 1)
+        #expect(result.notices.count == 1)
+        #expect(result.notices[0].contains("хотя бы раз в 33% озвученных секунд акта"))
+        #expect(result.notices[0].contains("порог 50%"))
+        #expect(result.notices[0].contains("[4] 500–540с"))
+
+        // тот же акт при бюджете, где снимать нечего, — только одна notice без снятия
+        let poor = EssayActCompositionService.dropOffThemeScenes(scenes, texts: [:], keywords: keywords,
+                                                                 budget: 340, actType: .struggle)
+        #expect(poor.dropped == 0)
+        #expect(poor.kept.count == 4)
+        #expect(poor.notices.count == 1)
+        #expect(poor.notices[0].contains("оставлен"))
+    }
+
+    @Test("правило 11: молчание в знаменателе, пустые лексемы и акт без озвученных секунд не мерятся")
+    func dropOffThemeScenesIgnoresUnmeasurableActs() {
+        let keywords = ["молот"]
+        // молчаливый акт: мерить тему нечем — это зона речевого гейта, не правила 11
+        let silent = [candidate(1, 100, 200, coverage: 0.0, preview: "молот"),
+                      candidate(2, 300, 400, coverage: 0.0, preview: "дождь")]
+        #expect(EssayActCompositionService.dropOffThemeScenes(silent, texts: [:], keywords: keywords,
+                                                              budget: 100, actType: .hook).notices.isEmpty)
+        // без лексем темы правила нет (вызывающий код не передал концепт)
+        let measured = [candidate(1, 100, 200, preview: "дождь"), candidate(2, 300, 400, preview: "ветер")]
+        #expect(EssayActCompositionService.dropOffThemeScenes(measured, texts: [:], keywords: [],
+                                                              budget: 100, actType: .hook).kept.count == 2)
+        // стем бьёт по вхождению, а не по доле слов: «молот» ловит и «молоться», пустой текст — нет
+        #expect(EssayActCompositionService.containsThemeLexeme(text: "молот и молот", keywords: keywords))
+        #expect(EssayActCompositionService.containsThemeLexeme(text: "Молоться без слов", keywords: keywords))
+        #expect(!EssayActCompositionService.containsThemeLexeme(text: "", keywords: keywords))
+        #expect(!EssayActCompositionService.containsThemeLexeme(text: "дождь и ветер", keywords: keywords))
+    }
+
+    @Test("validate(theme:): правило 11 работает сквозь валидатор, без theme — молчит")
+    func validateAppliesThemeRuleOnlyWithConcept() {
+        let concept = ThematicConcept(
+            word: "Молот", tagline: "Тег", philosophicalPremise: "Тезис",
+            suggestedTitle: "Хук | «Револьвер»", accentColorHex: "#F5D020")
+        // Лексема темы звучит только в [1]: 90 из 270 озвученных секунд = 33% < пола 50%,
+        // поэтому снимается самый короткий безтемный клип [4]. Снятие засчитывается в
+        // `droppedThemed`, а НЕ в `dropped`: несуществующих id здесь нет.
+        let candidates = [
+            candidate(1, 100, 200, preview: "молот"),
+            candidate(2, 250, 350, preview: "дождь ветер"),
+            candidate(3, 400, 460, preview: "дождь ветер туман"),
+            candidate(4, 500, 540, preview: "туман")
+        ]
+        let selection = ActCompositionSelection(orderedSceneIDs: [1, 2, 3, 4], cultMomentIDs: [], tagline: nil)
+        let withTheme = EssayActCompositionService.validate(
+            selection: selection, candidates: candidates, cultMoments: [],
+            budget: 300, actType: .struggle, theme: concept)
+        #expect(withTheme?.segments.count == 3)
+        #expect(withTheme?.dropped == 0)
+        #expect(withTheme?.droppedThemed == 1)
+
+        let withoutTheme = EssayActCompositionService.validate(
+            selection: selection, candidates: candidates, cultMoments: [],
+            budget: 300, actType: .struggle)
+        #expect(withoutTheme?.segments.count == 4)
+        #expect(withoutTheme?.dropped == 0)
+        #expect(withoutTheme?.droppedThemed == 0)
+    }
+
     @Test("validate: культ-флаг вставляет расширение хронологически, если влезает в бюджет")
     func validateCultInsertion() {
         let candidates = [
@@ -375,7 +523,7 @@ struct EssayActCompositionServiceTests {
 
     // MARK: - Хронология склейки внутри акта (правило 8, регресс прогона «Идентичность»)
 
-    @Test("validate: акт III выдаёт сцены хронологически, а не в порядке id модели (регресс 18,4,5,10,11,12,13)")
+    @Test("validate: акт III выдаёт сцены хронологически, а разорванный хвост снимает правило 10")
     func validateStruggleEmitsChronologicalSplice() {
         // 18 — сцена на 85% фильма (окно акта IV начинается с 7287с ⇒ спойлер), 4..13 — 5811–7740с.
         // Модель просила 18,4,5,10,11,12,13 ⇒ эссе открывалось фендором и откатывалось на 2500с назад.
@@ -391,18 +539,25 @@ struct EssayActCompositionServiceTests {
         let selection = ActCompositionSelection(orderedSceneIDs: [18, 4, 5, 10, 11, 12, 13],
                                                  cultMomentIDs: [], tagline: nil)
         // бюджет акта III = 780 × 0.35 = 273с; 271с отобранного = 99% ⇒ ни докидки, ни сноса перелёта;
-        // [13] сносится дедупом правила 3 как пересечение с [12] — отсюда «7 просил → 6 сегм.»
+        // [13] сносится дедупом правила 3 как пересечение с [12].
+        // Правило 10 после хронологизации: дыра 5996→7532 (1536с) НЕ снимается — снятие [10]
+        // уронило бы акт (207с) ниже 85% бюджета (232с), это только лог с числом.
+        // А вот [18] через 616с после [12] акт может позволить себе потерять: 250с ≥ 232с.
         let result = EssayActCompositionService.validate(
             selection: selection, candidates: candidates, cultMoments: [],
             budget: 273, actType: .struggle)
         #expect(result?.segments == [
             TimeSegment(start: 5811, end: 5876), TimeSegment(start: 5930, end: 5996),
             TimeSegment(start: 7532, end: 7596), TimeSegment(start: 7621, end: 7657),
-            TimeSegment(start: 7710, end: 7729), TimeSegment(start: 8345, end: 8366)
+            TimeSegment(start: 7710, end: 7729)
         ])
-        #expect(result?.segments.last == TimeSegment(start: 8345, end: 8366))
+        #expect(result?.segments.last != TimeSegment(start: 8345, end: 8366))
+        // Три снятия — три РАЗНЫХ счётчика (F7): `dropped` считает только несуществующие и
+        // повторяющиеся id, разброс живёт в `droppedScattered`, тема — в `droppedThemed`.
+        // Дедуп правила 3 ([13] поверх [12]) отдельного счётчика не заводит: это не дефект модели.
         #expect(result?.dropped == 0)
-        #expect(abs((result?.filledPercent ?? 0) - 271.0 / 273.0) < 0.001)
+        #expect(result?.droppedScattered == 1)
+        #expect(abs((result?.filledPercent ?? 0) - 250.0 / 273.0) < 0.001)
 
         // книжка не тронута сортировкой: неизвестный id в перемешанном заказе считает dropped
         // по-прежнему и даёт тот же набор сегментов в том же хронологическом порядке
@@ -411,6 +566,7 @@ struct EssayActCompositionServiceTests {
                                                  cultMomentIDs: [], tagline: nil),
             candidates: candidates, cultMoments: [], budget: 273, actType: .struggle)
         #expect(withInvalid?.dropped == 1)
+        #expect(withInvalid?.droppedScattered == 1)
         #expect(withInvalid?.segments == result?.segments)
     }
 
@@ -464,7 +620,7 @@ struct EssayActCompositionServiceTests {
         #expect(EssayActCompositionService.chronologicalSpliceOrder([], actType: .catharsis).isEmpty)
     }
 
-    @Test("validate: пустой выбор и nil → nil; тэглайн обрезается до 60 символов")
+    @Test("validate: пустой выбор и nil → nil; тэглайн режется по границе слова (H6)")
     func validateEdgeCases() {
         let candidates = [candidate(1, 100, 200)]
         #expect(EssayActCompositionService.validate(
@@ -472,11 +628,20 @@ struct EssayActCompositionServiceTests {
         #expect(EssayActCompositionService.validate(
             selection: ActCompositionSelection(orderedSceneIDs: [], cultMomentIDs: [], tagline: nil),
             candidates: candidates, cultMoments: [], budget: 1000, actType: .hook) == nil)
-        let longTagline = String(repeating: "т", count: 80)
+        // 65 символов: 60-й символ попадает внутрь слова «финалу» — именно этот обрыв
+        // читался как выдумка модели. Капа обязана остановиться на целом слове.
+        let longTagline = "Герой теряет контроль над игрой и каждый новый ход ведёт к финалу"
         let result = EssayActCompositionService.validate(
             selection: ActCompositionSelection(orderedSceneIDs: [1], cultMomentIDs: [], tagline: longTagline),
             candidates: candidates, cultMoments: [], budget: 1000, actType: .hook)
-        #expect(result?.tagline?.count == 60)
+        let tagline = result?.tagline ?? ""
+        let originalWords = longTagline.split(separator: " ").map(String.init)
+        let cappedWords = tagline.split(separator: " ").map(String.init)
+        #expect(!tagline.isEmpty)
+        #expect(tagline.count <= EssayActCompositionService.taglineMaximumCharacters)
+        #expect(cappedWords.count < originalWords.count)
+        #expect(cappedWords.allSatisfy { originalWords.contains($0) })
+        #expect(!tagline.contains("финал"))
     }
 
     // MARK: - Тэглайн акта (D9)
@@ -533,14 +698,21 @@ struct EssayActCompositionServiceTests {
             taken: ["Свет гаснет, и игра заканчивается"]) == nil)
     }
 
-    @Test("sanitizeTagline: потолок 60 символов; пустое, пробелы и чистая пунктуация → nil")
+    @Test("sanitizeTagline: потолок 60 символов по границе слова; пустое и пунктуация → nil")
     func sanitizeTaglineCapsAndRejectsEmpty() {
         #expect(EssayActCompositionService.sanitizeTagline(nil, conceptTagline: "Тег", taken: []) == nil)
         #expect(EssayActCompositionService.sanitizeTagline("   ", conceptTagline: "Тег", taken: []) == nil)
         #expect(EssayActCompositionService.sanitizeTagline("— … !", conceptTagline: "Тег", taken: []) == nil)
+        // одно слово длиннее предела резать нечем по пробелу — остаётся ровно cap
         let capped = EssayActCompositionService.sanitizeTagline(
             String(repeating: "т", count: 80), conceptTagline: "Тег", taken: [])
         #expect(capped?.count == EssayActCompositionService.taglineMaximumCharacters)
+        // фраза: граница слова раньше 60-го символа, обрыва не бывает (H6)
+        let phrase = EssayActCompositionService.sanitizeTagline(
+            "Герой теряет контроль над игрой и каждый новый ход ведёт к финалу",
+            conceptTagline: nil, taken: [])
+        #expect(phrase == "Герой теряет контроль над игрой и каждый новый ход ведёт к")
+        #expect((phrase?.count ?? 0) < EssayActCompositionService.taglineMaximumCharacters)
     }
 
     @Test("validate: отвергнутый тэглайн не портит сцены; без новых параметров поведение прежнее")
@@ -597,8 +769,9 @@ struct EssayActCompositionServiceTests {
         #expect(nested?.orderedSceneIDs == [4, 2])
 
         let tagline = EssayActCompositionService.parseSelection(
-            from: String(repeating: "{\"tagline\": \"\(String(repeating: "т", count: 80))\", \"scenes\": [1]}", count: 1))
-        #expect(tagline?.tagline?.count == 60)
+            from: "{\"tagline\": \"Герой теряет контроль над игрой и каждый новый ход ведёт к финалу\", \"scenes\": [1]}")
+        #expect(tagline?.tagline == "Герой теряет контроль над игрой и каждый новый ход ведёт к")
+        #expect((tagline?.tagline?.count ?? 0) <= EssayActCompositionService.taglineMaximumCharacters)
     }
 
     @Test("parseSelection: пустые/отсутствующие scenes и мусор → nil")
@@ -649,6 +822,32 @@ struct EssayActCompositionServiceTests {
         #expect(!prompt.contains("85–100%"))
         #expect(prompt.contains("Не выдумывай id, таймкоды, имена"))
         #expect(prompt.contains("\"scenes\": [2, 1, 5]"))
+    }
+
+    @Test("промпт акта: главная мысль, пол речи и предел разброса названы числами (B1.9)")
+    func composeActPromptCarriesSpeechAndScatterLimits() {
+        let prompt = actPrompt(hasCultMoments: true)
+        // «ГЛАВНАЯ МЫСЛЬ» отдельной строкой дублировала philosophicalPremise из «ТЕМА:» и жрала
+        // бюджет промпта; требование иллюстрировать тезис живёт одним блоком с темой.
+        #expect(prompt.contains("философский тезис: Тезис"))
+        #expect(prompt.contains("Каждая сцена обязана его иллюстрировать"))
+        #expect(prompt.contains("сцены с речью < 35% не брать"))
+        #expect(prompt.contains("разрыв ≤ 240 с"))
+        // числа промпта обязан нести тот же код, что и валидатор/гейт, а не литерал теста
+        #expect(prompt.contains("с речью < \(Int((LongformNarrativeDirector.minClipSpeechCoverage * 100).rounded()))%"))
+        #expect(prompt.contains("разрыв ≤ \(Int(EssayActCompositionService.maxInterSceneGapSeconds)) с"))
+        // обе меры названы СЕКУНДАМИ: модель видит длительности клипов, а не их речь
+        #expect(prompt.contains("ОЗВУЧЕННЫЕ СЕКУНДЫ"))
+        #expect(prompt.contains("не меньше \(Int((EssayActCompositionService.voicedFillMinimum * 100).rounded()))% бюджета"))
+        // порядок блоков: тема с главным требованием — до меню, требования к речи — перед меню
+        let themeRange = prompt.range(of: "ТЕМА:")?.lowerBound
+        let speechRange = prompt.range(of: "РЕЧЬ И РАЗБРОС")?.lowerBound
+        let menuRange = prompt.range(of: "КАНДИДАТЫ СЦЕН")?.lowerBound
+        #expect(themeRange != nil && speechRange != nil && menuRange != nil)
+        #expect(themeRange! < speechRange!)
+        #expect(speechRange! < menuRange!)
+        // orderRule правила 8 не тронут
+        #expect(prompt.contains("Склейка акта идёт по хронометражу фильма"))
     }
 
     @Test("промпт без подтверждённых культ-моментов: ни слова «КУЛЬТ» и cultMoments: [] (D3)")

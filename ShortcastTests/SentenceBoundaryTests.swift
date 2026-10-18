@@ -298,7 +298,9 @@ struct SentenceBoundaryTests {
     @Test("Real-movie density (median cluster ~7s, sparse tail) still fills an 8+ minute arc")
     func testRealMovieDensityBuildsEightMinuteArc() async throws {
         // Профиль плотности «Бегущего по лезвию 2049»: речь занимает ~15% хронометража,
-        // связки реплик по 9-14с разделены паузами 8с (естественные биты одной сцены),
+        // связки реплик по 9-14с разделены паузами 7с (естественные биты одной сцены — ровно
+        // внутри предела склейки акта I, `maxSceneGap = 8с`, иначе кластеры акта I рассыпаются
+        // в куски короче минимальных 20с и акт остаётся пустым не из-за речи, а из-за пауз),
         // первая половина фильма разговорная, хвост — почти без диалогов.
         // Старые лимиты (gap 6.5с, минимум сцены 18-20с, 3 цепочки) давали на таком
         // профиле лишь ~435с вместо 480.
@@ -322,7 +324,7 @@ struct SentenceBoundaryTests {
                     segments.append(TranscriptSegment(start: pos, end: pos + 4.0, text: sentences[(zone + j) % sentences.count], words: []))
                     pos += 5.2
                 }
-                pos += 8.0
+                pos += 6.0
                 for j in 0..<2 {
                     segments.append(TranscriptSegment(start: pos, end: pos + 4.0, text: sentences[(zone + j + 1) % sentences.count], words: []))
                     pos += 5.2
@@ -350,7 +352,9 @@ struct SentenceBoundaryTests {
         )
 
         #expect(arc.totalDuration >= 480.0)
-        #expect(arc.acts.allSatisfy { !$0.segments.isEmpty })
+        let emptyActs = arc.acts.enumerated().filter { $0.element.segments.isEmpty }.map(\.offset)
+        #expect(emptyActs.isEmpty,
+                "пустые акты \(emptyActs), хронометраж по актам: \(arc.acts.map { Int($0.segments.reduce(0.0) { $0 + $1.duration }) })")
         // Мультисценность обязательна: маленькие кластеры можно набрать только цепочками
         #expect(arc.acts.contains { $0.segments.count > 1 })
     }

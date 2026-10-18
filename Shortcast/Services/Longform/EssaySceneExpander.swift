@@ -1,16 +1,35 @@
 import Foundation
+import OSLog
 
 /// Экспансия подтверждённых культ-моментов в полноценные сцены-кандидаты меню акта:
 /// цитата ± 30с сидами, рост до границ сцены по правилу пауз скорера, кап 90с
 /// с центром на цитате, снап границ по предложениям и довалидация завершённости
 /// финальной реплики через ThoughtCompletionScorer.
+///
+/// F2: экспансия обязана подчиняться ТОЙ ЖЕ речевой политике, что и меню директора.
+/// Раньше она строила `SceneCandidate` без какой-либо проверки покрытия и без предела
+/// привязки границ, то есть молчаливые клипы входили в эссе напрямую, минуя весь
+/// «резать по речи» фильтр меню.
 struct EssaySceneExpander: Sendable {
+
+    private static let logger = Logger(subsystem: "app.shortcast", category: "EssaySceneExpander")
 
     static let maxCultSceneDuration: Double = 90.0
     static let expansionRadiusSeconds: Double = 30.0
     /// Паритет с cultMomentBoost скорера (60 очков за полное покрытие окна моментом):
     /// культ-экспансии всплывают в топ-апе валидатора раньше обычных кандидатов
     static let cultExpansionScore: Double = 60.0
+    /// Порог речи экспансии — ТОЙ ЖЕ политикой, что и гейт меню
+    /// `LongformNarrativeDirector.minClipSpeechCoverage`; значение не дублируется литералом,
+    /// чтобы две точки монтажа не разъехались при калибровке (пол задаёт директор, экспандер
+    /// не имеет права изобретать собственный).
+    static let minSceneSpeechCoverage: Double = LongformNarrativeDirector.minClipSpeechCoverage
+    /// Предел привязки конца к границе предложения — тот же
+    /// `LongformNarrativeDirector.maxBoundaryExtensionSeconds`, что и у цепочки директора:
+    /// без него снап имел право утащить конец в тишину (именно так рождались
+    /// 104.8с @14% речи), а `maxExtensionSeconds == 0` в значении по умолчанию — не «предел
+    /// не задан», а «предела нет вовсе».
+    static let sceneBoundaryExtensionSeconds: Double = LongformNarrativeDirector.maxBoundaryExtensionSeconds
 
     func cultSceneCandidates(
         for cultMoments: [CultMoment],
@@ -24,13 +43,20 @@ struct EssaySceneExpander: Sendable {
 
         var candidates: [SceneCandidate] = []
         var builtRanges: [TimeSegment] = []
+        // F2: число снятых молчаливых сцен считается отдельно и печатается ОДНОЙ строкой
+        // в конце: «акт пуст» без причины и «молчаливая культ-сцена» без числа одинаково
+        // нечитаемы в логе.
+        var silentDropped = 0
         // Правило пауз паритетно отбору сцен директора (~maxSceneGap)
         let maxSceneGap: Double = (actType == .hook) ? 8.0 : 10.0
         let detector = SentenceBoundaryDetector(
             headPadding: Self.headPadding(for: actType),
             tailPadding: 0.85,
-            minSegmentDuration: 12.0,
-            maxShortsDuration: Self.maxCultSceneDuration
+            minSegmentDuration: LongformNarrativeDirector.minSceneSeconds,
+            maxShortsDuration: Self.maxCultSceneDuration,
+            // F2: предел привязки границы обязан быть задан — default 0 означает «расти
+            // сколько влезает», и снап утаскивал конец в тишину
+            maxExtensionSeconds: Self.sceneBoundaryExtensionSeconds
         )
 
         for moment in cultMoments {
@@ -100,15 +126,28 @@ struct EssaySceneExpander: Sendable {
             guard !Self.overlapsAny(scene, in: usedRanges),
                   !Self.overlapsAny(scene, in: builtRanges) else { continue }
 
-            candidates.append(SceneCandidate.make(
+            let candidate = SceneCandidate.make(
                 id: startingID + candidates.count,
                 range: scene,
                 in: segments,
                 cultMoments: cultMoments,
                 score: Self.cultExpansionScore,
                 isCultExpansion: true
-            ))
+            )
+            // F2: речевой гейт экспансии — тот же, что у меню: покрытие речи не ниже пола
+            // директора. Молчание не имеет права «выращивать» сцену, а без этой проверки
+            // молчаливый клип возвращался в эссе в обход политики «резать по речи».
+            // Отклонённый кандидат НЕ съедает id: нумерация остаётся без дырок.
+            guard candidate.speechCoverage >= Self.minSceneSpeechCoverage else {
+                silentDropped += 1
+                continue
+            }
+            candidates.append(candidate)
             builtRanges.append(scene)
+        }
+        if silentDropped > 0 {
+            let floor = Int((Self.minSceneSpeechCoverage * 100).rounded())
+            Self.logger.notice("экспансия культ-моментов: снято \(silentDropped, privacy: .public) молчаливых сцен с речью ниже гейта меню \(floor, privacy: .public)% — в эссе их нет")
         }
         return candidates
     }

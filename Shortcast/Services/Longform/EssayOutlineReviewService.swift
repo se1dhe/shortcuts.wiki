@@ -6,14 +6,21 @@ import OSLog
 /// один LLM-вызов (rating 0-10 + ≤5 механических правок) → жёсткое применение правок
 /// (drop/reorder/swap, §3). Промпты, сериализатор, парсер и апликатор — чистые статики;
 /// review только гоняет таймаут-гонку (паттерн CultMomentProposalService).
+/// B2/H7: аутлайн печатает на акт бюджет, собранное и ОЗВУЧЕННОЕ время с процентами и точный
+/// список id; арифметика правок считает озвученные секунды и никогда не требует пола,
+/// недостижимого для уже голодного акта; итог «ревью: рейтинг R, правок N, применено M»
+/// печатается всегда, включая 0 применённых.
 struct EssayOutlineReviewService: Sendable {
 
     static let requestTimeoutSeconds: TimeInterval = 150
     static let acceptThreshold = 7.0          // rating < 7 → пробуем применить правки
     static let maxReservePerAct = 5
     static let maxFixesPerRound = 5
-    /// D16: симметрия с swap — drop обязан оставлять акт в 80–110% бюджета, а эссе не
+    /// D16/B2: симметрия с swap — drop обязан оставлять акт в 80–110% бюджета, а эссе не
     /// сжимать ниже 85% исходного (в прогоне «Идентичность» критик съел 29% монтажа).
+    /// B2: пол считается от `min(бюджет акта, текущий хронометраж акта)` и по ОЗВУЧЕННЫМ
+    /// секундам: акт IV прогона 2026-10-18 стоял на 20% бюджета, и наивный «80% бюджета»
+    /// делал каждую правку арифметически неприменимой (3 предложено, 0 применено).
     static let actBudgetFloor = 0.80
     static let actBudgetCeiling = 1.10
     static let essayFloor = 0.85
@@ -32,6 +39,10 @@ struct EssayOutlineReviewService: Sendable {
     /// (report.reserveByAct, топ-5 по скору) — глобальный R{m}; терминальные безмолвные
     /// клипы помечаются суффиксом. EssayOutlineModel хранит соответствия id → место в арке
     /// (в памяти, не персистится) — на них опирается applyFixes.
+    /// B2/H7: шапка акта сериализует бюджет, собранный и ОЗВУЧЕННЫЙ хронометраж с процентами
+    /// и точный список id акта. Критик, который не видит, что акт стоит на 20% бюджета,
+    /// предлагает drop — единственную правку, которая в таком акте арифметически неприменима
+    /// (прогон 2026-10-18: 3 правки предложено, 0 применено).
     static func buildOutline(arc: LongformNarrativeArc, report: EssayCompositionReport,
                              transcript: Transcript) -> EssayOutlineModel {
         let useHours = max(arc.segments.map(\.end).max() ?? 0.0,
@@ -41,18 +52,43 @@ struct EssayOutlineReviewService: Sendable {
             "ЭССЕ «\(arc.concept.word)» по фильму «\(arc.movieTitle)» — общая длительность \(durationStamp(arc.totalDuration))."
         ]
         var scenes: [EssayOutlineModel.SceneRef] = []
+
+        // Id выдаёт этот же счётчик до печати шапки: шапка обязана перечислять ровно те id,
+        // которые появятся под ней, иначе «точный остаток S-id» превращается в выдумку.
         var sceneCounter = 1
+        var actSceneIDs: [[String]] = []
+        for act in arc.acts {
+            let ids = (0..<act.segments.count).map { _ in
+                let id = "S\(sceneCounter)"
+                sceneCounter += 1
+                return id
+            }
+            actSceneIDs.append(ids)
+        }
 
         for (actIndex, act) in arc.acts.enumerated() {
             var actLine = "АКТ \(romanNumeral(actIndex)) «\(act.title)»"
             if let tagline = act.tagline?.trimmed, !tagline.isEmpty {
                 actLine += " — \(tagline)"
             }
+            let rawTotal = act.segments.reduce(0.0) { $0 + $1.duration }
+            let voicedTotal = EssayDirectorService.voicedDuration(segments: act.segments,
+                                                                  transcript: transcript)
+            let budget = actIndex < report.actBudgets.count ? report.actBudgets[actIndex] : 0.0
+            if budget > 0 {
+                actLine += " — бюджет \(Int(budget.rounded()))с, собрано \(Int(rawTotal.rounded()))с "
+                    + "(\(percentOfBudget(rawTotal, budget))%), озвучено \(Int(voicedTotal.rounded()))с "
+                    + "(\(percentOfBudget(voicedTotal, budget))%)"
+            } else {
+                actLine += " — собрано \(Int(rawTotal.rounded()))с, озвучено \(Int(voicedTotal.rounded()))с"
+            }
+            actLine += actSceneIDs[actIndex].isEmpty
+                ? ", сцен нет"
+                : ", сцены \(actSceneIDs[actIndex].joined(separator: ","))"
             lines.append(actLine)
 
             for (segmentIndex, segment) in act.segments.enumerated() {
-                let id = "S\(sceneCounter)"
-                sceneCounter += 1
+                let id = actSceneIDs[actIndex][segmentIndex]
                 let isTerminal = report.terminalClips.contains {
                     abs($0.start - segment.start) < 0.01 && abs($0.end - segment.end) < 0.01
                 }
@@ -138,6 +174,12 @@ struct EssayOutlineReviewService: Sendable {
         ["I", "II", "III", "IV"][min(max(actIndex, 0), 3)]
     }
 
+    /// B2: процент от бюджета акта для шапки аутлайна. Бюджет 0 (легасивные арки без отчёта)
+    /// — 0%, а не деление на ноль.
+    private static func percentOfBudget(_ value: Double, _ budget: Double) -> Int {
+        budget > 0 ? Int((value / budget * 100).rounded()) : 0
+    }
+
     // MARK: - Парсер ревью (статик)
 
     /// Фенсы; объект `{"reasoning","rating","fixes"}`; rating — толерантное число,
@@ -199,9 +241,16 @@ struct EssayOutlineReviewService: Sendable {
     /// `transcript` — трассa перепроверки текстов: биты и интро подтверждены по монтажу ДО ревью,
     /// а `textsGrounded` заставляет перерендер пропустить стадию заземления. Без него (легаси-вызовы)
     /// тексты остаются как есть.
+    /// B2: с транскриптом арифметика правок считается по ОЗВУЧЕННЫМ секундам
+    /// (`EssayDirectorService.voicedDuration`) — молчаливый футаж не имеет права держать бюджет;
+    /// без транскрипта остаётся сырой таймкод. Пол drop больше не может быть недостижим: он
+    /// считается от `min(бюджет акта, текущий хронометраж акта)`.
+    /// `rating` — оценка критика, нужна един для итоговой строки «ревью: рейтинг R, правок N,
+    /// применено M», которая обязана печататься и при нуле применённых правок.
     static func applyFixes(_ fixes: [OutlineFix], to arc: LongformNarrativeArc,
                            outline: EssayOutlineModel, actBudgets: [Double]? = nil,
-                           transcript: Transcript? = nil) -> LongformNarrativeArc? {
+                           transcript: Transcript? = nil,
+                           rating: Double? = nil) -> LongformNarrativeArc? {
         guard !fixes.isEmpty else { return nil }
         let budgets = actBudgets ?? [LongformActType.hook, .downfall, .struggle, .catharsis]
             .map { canonicalEssayTarget * $0.targetDurationRatio }
@@ -226,8 +275,10 @@ struct EssayOutlineReviewService: Sendable {
         var applied = 0
         var usedReserveIDs = Set<String>()
         // Пол эссе считается от ИСХОДНОГО хронометража и обновляется каждой применённой
-        // правкой, меняющей хронометраж (drop — минус, swap — дельта резерва)
-        let originalEssayDuration = arc.totalDuration
+        // правкой, меняющей хронометраж (drop — минус, swap — дельта резерва).
+        // B2: с транскриптом это ОЗВУЧЕННЫЙ хронометраж — иначе 477с тишины держали бы пол 85%
+        // и ни одна правка не прошла бы по арифметике.
+        let originalEssayDuration = measuredDuration(of: arc.segments, transcript: transcript)
         var essayDuration = originalEssayDuration
 
         for fix in fixes {
@@ -260,21 +311,27 @@ struct EssayOutlineReviewService: Sendable {
                     loggerReject(fix, "бюджет акта не задан")
                     continue
                 }
-                // D16: акт не имеет права оставаться без сцен ИЛИ голодать — терминальные
-                // клипы в сравнение не входят (бюджет акта 4 уже урезан под них, паритет swap)
-                let droppedDuration = slots[ref.actIndex][slotIndex].segment.duration
-                let actTotal = slots[ref.actIndex]
-                    .filter { !$0.isTerminal }
-                    .reduce(0.0) { $0 + $1.segment.duration }
+                // D16/B2: акт не имеет права оставаться без сцен ИЛИ голодать — терминальные
+                // клипы в сравнение не входят (бюджет акта 4 уже урезан под них, паритет swap).
+                // B2: пол берётся от min(бюджет, текущий хронометраж акта). В прогоне
+                // 2026-10-18 акт IV стоял на 20% бюджета, и «не ниже 80% бюджета» делал любой
+                // drop арифметически невозможным — 3 предложенные правки, 0 применённых.
+                let droppedDuration = measuredDuration(
+                    of: [slots[ref.actIndex][slotIndex].segment], transcript: transcript)
+                let actTotal = measuredDuration(
+                    of: slots[ref.actIndex].filter { !$0.isTerminal }.map(\.segment),
+                    transcript: transcript)
                 let newActTotal = actTotal - droppedDuration
                 let newEssayTotal = essayDuration - droppedDuration
+                let floorReference = min(budgets[ref.actIndex], actTotal)
                 let actPercent = budgets[ref.actIndex] > 0
                     ? newActTotal / budgets[ref.actIndex] * 100.0 : 0.0
                 let essayPercent = originalEssayDuration > 0
                     ? newEssayTotal / originalEssayDuration * 100.0 : 0.0
-                guard newActTotal >= budgets[ref.actIndex] * actBudgetFloor,
+                guard newActTotal >= floorReference * actBudgetFloor,
                       newEssayTotal >= originalEssayDuration * essayFloor else {
-                    loggerReject(fix, "drop выводит акт ниже 80% бюджета или эссе ниже 85% — акт \(romanNumeral(ref.actIndex)): \(Int(actPercent.rounded()))%, эссе: \(Int(essayPercent.rounded()))%")
+                    loggerReject(fix, Self.dropRejectionReason(
+                        actIndex: ref.actIndex, actPercent: actPercent, essayPercent: essayPercent))
                     continue
                 }
                 slots[ref.actIndex].remove(at: slotIndex)
@@ -309,12 +366,21 @@ struct EssayOutlineReviewService: Sendable {
                     loggerReject(fix, "сцены акта не найдены среди оставшихся")
                     continue
                 }
-                slots[actIndex] = reordered
                 // Безмолвные финалы — строго последними (стабильное разбиение)
-                if slots[actIndex].contains(where: \.isTerminal) {
-                    let ordered = slots[actIndex]
-                    slots[actIndex] = ordered.filter { !$0.isTerminal } + ordered.filter { $0.isTerminal }
+                if reordered.contains(where: \.isTerminal) {
+                    reordered = reordered.filter { !$0.isTerminal } + reordered.filter { $0.isTerminal }
                 }
+                // F3: reorder обязан СОВПАДАТЬ с хронологией склейки. Акт монтируется по
+                // таймкодам фильма (правило 8 валидатора), поэтому «новый порядок»,
+                // начинающий сцену раньше конца предыдущей, — это перемотка: итоговая
+                // огибающая снимала бы эти сцены, и правка тихо уничтожала бы материал.
+                // Теперь такой reorder отклоняется числом, а не применяется.
+                if let violation = Self.firstChronologyViolation(of: reordered.map(\.segment)) {
+                    loggerReject(fix, Self.reorderChronologyReject(actIndex: actIndex,
+                                                                   violation: violation))
+                    continue
+                }
+                slots[actIndex] = reordered
                 applied += 1
 
             case .swap:
@@ -351,38 +417,91 @@ struct EssayOutlineReviewService: Sendable {
                     loggerReject(fix, "кандидат пересекается со сценами акта")
                     continue
                 }
+                // F3: резерв заперт хронологическим коридором акта — тем же инвариантом,
+                // который держит `monotonicEnvelope` (∀ акт i>0: min(start) ≥ max(end)
+                // предыдущего). Без проверки свап либо возвращал в эссе материал, снятый
+                // огибающей как перемотку, либо вставлял клип ПОСЛЕ старта следующего акта —
+                // и итоговая огибающая вырезала бы уже смонтированные сцены соседа.
+                let corridor = EssayDirectorService.actCorridor(actIndex: actIndex,
+                                                                acts: slots.map { $0.map(\.segment) })
+                guard newSegment.start >= corridor.lowerBound,
+                      newSegment.end <= corridor.upperBound else {
+                    loggerReject(fix, Self.swapChronologyReject(
+                        actIndex: actIndex, candidateID: inID, candidate: newSegment,
+                        corridor: corridor))
+                    continue
+                }
                 // Сцены сверяются с бюджетом сцен: бюджеты акта 4 уже урезаны под
                 // безмолвные терминальные клипы (EssayDirectorService.composeArc), поэтому
                 // терминальные слоты в newTotal не входят — иначе сцены акта 4, заполняющие
                 // ≥85% урезанного бюджета, почти всегда дают тотал >110% и свапы финального
                 // акта отвергаются впустую.
-                let newTotal = slots[actIndex]
-                    .filter { !$0.isTerminal }
-                    .reduce(0.0) { $0 + $1.segment.duration }
-                    - oldSegment.duration
-                    + newSegment.duration
+                // B2/F4: МЕРА ОДНА — та, что задаёт `transcript` (с ним — ОЗВУЧЕННЫЕ секунды,
+                // без него — сырой таймкод); пол, потолок и текст отказа называют её же.
+                // Сверять озвучку с бюджетом, печатая «80–110%», означало бы отвергать правку
+                // числом, которое критик не мог бы проверить по аутлайну.
+                let actScenesTotal = measuredDuration(
+                    of: slots[actIndex].filter { !$0.isTerminal }.map(\.segment),
+                    transcript: transcript)
+                let newTotal = actScenesTotal
+                    - measuredDuration(of: [oldSegment], transcript: transcript)
+                    + measuredDuration(of: [newSegment], transcript: transcript)
+                // B2/H7: пол свапа клампится текущим хронометражем акта — тот же аргумент, что
+                // и у drop: акт IV прогона 2026-10-18 стоял на 20% бюджета, и замена,
+                // оставлявшая акт как есть, отклонялась бы «недобрами». Промпт обещает критику
+                // swap как замену негодному drop, и обещание обязано исполняться.
+                let swapFloorReference = min(budgets.indices.contains(actIndex) ? budgets[actIndex] : 0.0,
+                                             actScenesTotal)
                 guard actIndex < budgets.count,
-                      newTotal >= budgets[actIndex] * actBudgetFloor,
+                      newTotal >= swapFloorReference * actBudgetFloor,
                       newTotal <= budgets[actIndex] * actBudgetCeiling
                 else {
-                    loggerReject(fix, "бюджет акта выходит за 80–110%")
+                    loggerReject(fix, Self.swapBudgetReject(
+                        actIndex: actIndex, candidateID: inID, total: newTotal,
+                        budget: actIndex < budgets.count ? budgets[actIndex] : 0.0,
+                        floor: swapFloorReference * actBudgetFloor,
+                        ceiling: actIndex < budgets.count
+                            ? budgets[actIndex] * actBudgetCeiling : 0.0,
+                        measure: Self.measureName(transcript: transcript)))
                     continue
                 }
                 slots[actIndex][slotIndex] = Slot(
                     originalIndex: nil, segment: newSegment, isTerminal: false)
+                // F3: вставленный клип обязан занять своё место в хронологии акта, а не слот
+                // удалённой сцены: замена S3 (500с) резервом на 800с оставляла бы ряд
+                // [800,700,900] — ровно ту перемотку, которую запрещает огибающая.
+                slots[actIndex] = Self.orderedActSlots(slots[actIndex])
                 usedReserveIDs.insert(inID)
-                essayDuration += newSegment.duration - oldSegment.duration
+                essayDuration += measuredDuration(of: [newSegment], transcript: transcript)
+                    - measuredDuration(of: [oldSegment], transcript: transcript)
                 applied += 1
             }
         }
 
+        // B2/H7: итог ревью печатается ВСЕГДА, пока правки были: прогон 2026-10-18 предложил 3
+        // и применил 0, а агрегата в логе не было вовсе — «критик молчит» неотличим от
+        // «критик правит». Перерендер по-прежнему только при применённых правках.
+        // F6: вторая строка «applyFixes: применено N из M» убрана — оба числа уже есть в
+        // итоге, а политика требует ровно одну notice на случай деградации.
+        Self.logger.notice("\(Self.reviewSummaryNotice(rating: rating, proposed: fixes.count, applied: applied), privacy: .public)")
+
         guard applied > 0 else { return nil }
-        Self.logger.notice("applyFixes: применено \(applied, privacy: .public) из \(fixes.count, privacy: .public) правок")
         var acts = arc.acts
         for actIndex in acts.indices {
             guard actIndex < slots.count else { continue }
             acts[actIndex].segments = slots[actIndex].map(\.segment)
         }
+        // F3: огибающая — ПОСЛЕДНИЙ этап монтажа эссе, а не этап композиции. `WorkspaceModel`
+        // отдаёт `fixedArc` в перерендер напрямую, поэтому тот же страж порядка, что и в конце
+        // `composeArc`, обязан стоять здесь: иначе reorder/swap критика возвращали в эссе
+        // перемотку, снятую при композиции (инвариант B2.6: ∀ акт i>0 min(start) ≥ max(end)
+        // предыдущего). Правки, прошедшие проверки выше, её не трогают — молчание огибающей
+        // и есть доказательство, что проверки не декоративные.
+        let envelope = EssayDirectorService.monotonicEnvelope(acts: acts)
+        if let notice = envelope.notice {
+            Self.logger.notice("\(notice, privacy: .public)")
+        }
+        acts = envelope.acts
         var rebuilt = LongformNarrativeArc(
             id: arc.id,
             movieTitle: arc.movieTitle,
@@ -395,6 +514,9 @@ struct EssayOutlineReviewService: Sendable {
             // и заземлённые тексты переживают правки без изменений — потеряв их, перерендер
             // снова сжёг бы субтитры поверх финального кадра и переписал тексты актов.
             introQuote: arc.introQuote,
+            // B2: тезис интро — единственный экран текстового пролога после удаления карточек
+            // актов; без этой строки перерендер терял бы философский тезис эссе.
+            introThesis: arc.introThesis,
             wordlessSpans: arc.wordlessSpans,
             textsGrounded: arc.textsGrounded)
         // Цитата и биты были подтверждены по монтажу ДО ревью, а textsGrounded заставляет
@@ -415,8 +537,105 @@ struct EssayOutlineReviewService: Sendable {
         var isTerminal: Bool
     }
 
+    /// F3: ряд слотов акта в хронологическом порядке; безмолвные терминалы — всегда хвостом
+    /// (их пиновает правило 6 валидатора и рендер финала). Тай-брейки детерминированы:
+    /// равные старты разбирают концы, равные концы — originalIndex (у внесённых свапом его
+    /// нет, они идут последними).
+    fileprivate static func orderedActSlots(_ slots: [Slot]) -> [Slot] {
+        let body = slots.filter { !$0.isTerminal }.sorted { left, right in
+            if left.segment.start != right.segment.start {
+                return left.segment.start < right.segment.start
+            }
+            if left.segment.end != right.segment.end { return left.segment.end < right.segment.end }
+            return (left.originalIndex ?? .max) < (right.originalIndex ?? .max)
+        }
+        return body + slots.filter { $0.isTerminal }
+    }
+
     private static func loggerReject(_ fix: OutlineFix, _ reason: String) {
         Self.logger.notice("applyFixes: правка \(fix.action.rawValue, privacy: .public) отклонена — \(reason, privacy: .public)")
+    }
+
+    /// B2/H7: текст отказа drop. Проценты считаются ОТ БЮДЖЕТА акта (пол при этом клампится
+    /// его фактическим хронометражем) — строка обязана оставаться тем же живым текстом прогона
+    /// 2026-10-18 «…— акт IV: 20%, эссе: 84%», поэтому арифметика вынесена в чистую статику
+    /// и воспроизводимость проверена тестом, а не ручным чтением логов.
+    static func dropRejectionReason(actIndex: Int, actPercent: Double,
+                                    essayPercent: Double) -> String {
+        "drop выводит акт ниже 80% бюджета или эссе ниже 85% — акт \(romanNumeral(actIndex)): "
+            + "\(Int(actPercent.rounded()))%, эссе: \(Int(essayPercent.rounded()))%"
+    }
+
+    /// B2: мера хронометража для арифметики правок: с транскриптом — ОЗВУЧЕННЫЕ секунды
+    /// (`EssayDirectorService.voicedDuration`, одна реализация на проект), без транскрипта
+    /// (легаси-вызовы) — сырой таймкод.
+    static func measuredDuration(of segments: [TimeSegment], transcript: Transcript?) -> Double {
+        guard let transcript else {
+            return segments.reduce(0.0) { $0 + $1.duration }
+        }
+        return EssayDirectorService.voicedDuration(segments: segments, transcript: transcript)
+    }
+
+    /// F4: НАЗВАНИЕ меры, в которой апликер сверяет акт с бюджетом: с транскриптом —
+    /// «озвученные секунды», без него — «сырой хронометраж». Текст отказа обязан печатать его
+    /// же: «80–110%» без названия меры критик читает как процент от другой величины и
+    /// не может понять, почему правку отвергли (замеренный случай: озвучку сравнивали с
+    /// бюджетом, а в сообщении стоял сырой коридор).
+    static func measureName(transcript: Transcript?) -> String {
+        transcript == nil ? "сырой хронометраж" : "озвученные секунды"
+    }
+
+    /// F3: первое расхождение хронологии ряда сегментов — сегмент, начинающийся раньше
+    /// бегущего конца предыдущего материала (инвариант B2.6 внутри акта). Nil — ряд монотонен.
+    /// Тот же обход, что у `EssayDirectorService.monotonicEnvelope`, но без мутации: здесь он
+    /// нужен, чтобы ПРАВКУ отклонить, а не применять и потом резать сцены.
+    static func firstChronologyViolation(of segments: [TimeSegment])
+        -> (index: Int, start: Double, boundary: Double)? {
+        var boundary = 0.0
+        for (index, segment) in segments.enumerated() {
+            if segment.start < boundary { return (index, segment.start, boundary) }
+            boundary = max(boundary, segment.end)
+        }
+        return nil
+    }
+
+    /// F3: отказ перестановке, расходящейся с хронометражом фильма: позиция, оба числа и
+    /// граница. Критик обязан понимать причину, а не получать «правка не применена».
+    static func reorderChronologyReject(
+        actIndex: Int, violation: (index: Int, start: Double, boundary: Double)) -> String {
+        "reorder отклонён: склейка акта \(romanNumeral(actIndex)) идёт по хронометражу фильма, "
+            + "а позиция \(violation.index + 1) начинается с \(Int(violation.start))с раньше конца "
+            + "предыдущего материала \(Int(violation.boundary))с — огибающая сняла бы этот ряд как перемотку"
+    }
+
+    /// F3: отказ резерву, выходящему за хронологический коридор акта (граница, которую держит
+    /// `monotonicEnvelope`). Верхний край для последнего акта бесконечен — это пишется словами,
+    /// а не числом 9223372036854775807.
+    static func swapChronologyReject(actIndex: Int, candidateID: String, candidate: TimeSegment,
+                                     corridor: ClosedRange<Double>) -> String {
+        let upper = corridor.upperBound.isInfinite
+            ? "следующего акта нет"
+            : "не позже старта следующего акта \(Int(corridor.upperBound))с"
+        return "swap отклонён: резерв \(candidateID) \(Int(candidate.start))–\(Int(candidate.end))с "
+            + "выходит за хронологический коридор акта \(romanNumeral(actIndex)) (пол \(Int(corridor.lowerBound))с, \(upper)) "
+            + "— правка вернула бы в монтаж перемотку, снятую огибающей, либо съела бы сцены соседнего акта"
+    }
+
+    /// F4: честный текст переполнения/недобора свапа — с НАЗВАНИЕМ меры, числом секунд акта
+    /// после замены, бюджетом, процентом и границами коридора.
+    static func swapBudgetReject(actIndex: Int, candidateID: String, total: Double, budget: Double,
+                                 floor: Double, ceiling: Double, measure: String) -> String {
+        let percent = budget > 0 ? Int((total / budget * 100).rounded()) : 0
+        return "swap отклонён: \(measure) акта \(romanNumeral(actIndex)) после замены \(candidateID) — "
+            + "\(Int(total))с при бюджете \(Int(budget))с (\(percent)%, коридор "
+            + "\(Int((actBudgetFloor * 100).rounded()))–\(Int((actBudgetCeiling * 100).rounded()))%: пол \(Int(floor))с, потолок \(Int(ceiling))с)"
+    }
+
+    /// B2/H7: единственная итоговая строка ревью с всеми тремя числами. Рейтинг неизвестен
+    /// легаси-вызову (параметр nil) — тогда без него, но правки и применение видны всегда.
+    static func reviewSummaryNotice(rating: Double?, proposed: Int, applied: Int) -> String {
+        let head = rating.map { String(format: "рейтинг %.1f", $0) } ?? "рейтинг не передан"
+        return "ревью: \(head), правок \(proposed), применено \(applied)"
     }
 
     // MARK: - Промпты (статики)
@@ -438,6 +657,10 @@ struct EssayOutlineReviewService: Sendable {
         - {"action": "swap", "scene": "S11", "candidate": "R3"} — заменить сцену резервным кандидатом из РЕЗЕРВА.
         Не выдумывай id сцен и кандидатов: используй ТОЛЬКО id из аутлайна. Не более 5 правок. \
         Сцену с пометкой «БЕЗМОЛВНЫЙ КУЛЬТОВЫЙ ФИНАЛ» не убирай и не заменяй — она не дропается и не свапается. \
+        В шапке каждого акта указаны бюджет и фактические «собрано/озвучено» с процентами, \
+        затем точный список id этого акта. drop механически применим только если акт после удаления \
+        остаётся не ниже 80% своего бюджета; если акт УЖЕ собран ниже 80% (P% в шапке < 80), drop для \
+        него невозможен — вместо него предлагай swap с кандидатом РЕЗЕРВА того же акта. \
         Если оценка 7 или выше — верни пустой массив fixes.
         ФОРМАТ — СТРОГО валидный JSON без markdown:
         {"reasoning": "...", "rating": 8, "fixes": [...]}

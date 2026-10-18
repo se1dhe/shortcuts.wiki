@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import NaturalLanguage
 import Observation
@@ -126,8 +127,7 @@ final class TranscriptionService {
     /// `initialPrompt` — стартовая подсказка декодера (название фильма, имена героев);
     /// применяется только на Whisper-пути, сайдкар её не трогает.
     func transcript(for videoURL: URL, languageHint: String = "", modelCacheDir: URL? = nil, initialPrompt: String? = nil, progress: (@Sendable (Double) -> Void)? = nil) async throws -> Transcript {
-        if let sidecar = Self.findSidecar(for: videoURL),
-           let parsed = Self.parseSubtitles(at: sidecar) {
+        if let parsed = Self.loadSidecar(for: videoURL) {
             phase = .ready
             return parsed
         }
@@ -192,12 +192,28 @@ final class TranscriptionService {
         var options = DecodingOptions()
         options.task = .transcribe
         options.wordTimestamps = true
+        // Молчаливые окна НЕ выбрасываем: SegmentSeeker.swift:58 отбрасывает целое
+        // 30-секундное окно только `if let threshold = options.noSpeechThreshold` — с nil
+        // окно остаётся в результате, и его тишина видна дальше по конвейеру (метрики,
+        // гейты покрытия), а не исчезает бесследно. WhisperKit — удалённый SPM-пакет,
+        // патчить его нельзя, поэтому порог снят здесь.
+        options.noSpeechThreshold = nil
+        // Пустые токены декодер не печатает: из них рождались кью вида «…» на 0.02 с
+        options.suppressBlank = true
         if let code = Self.languageCode(from: languageHint) {
             options.language = code
             options.detectLanguage = false
             Self.log("forcing decode language: \(code)")
+        } else if let probed = await languageProbe(with: whisper, audioPath: audioURL.path) {
+            // Язык фиксируется ОДНИМ пробингом вместо переопределения на каждом окне:
+            // TranscribeTask.swift:311-333 гоняет детектор заново в каждом 30-секундном
+            // окне, и метка скакала — так на русском фильме появился «kk».
+            options.language = probed
+            options.detectLanguage = false
+            Self.log("язык зафиксирован пробингом: \(probed) (один проход вместо переопределения в каждом окне)")
         } else {
             options.detectLanguage = true
+            Self.log("пробинг языка не дал результата: окно 30с из середины фильма пусто или не читается — язык остаётся определяемым в каждом окне")
         }
         if let prompt = initialPrompt?.trimmed, !prompt.isEmpty {
             // WhisperKit 0.9: строкового prompt нет — стартовая подсказка идёт через
@@ -227,6 +243,37 @@ final class TranscriptionService {
         phase = .ready
         return transcript
     }
+
+    /// Пробинг языка по ОДНОМУ 30-секундному окну из середины фильма (в начале — логотипы
+    /// и заставка, в конце — титры: там детектор и начинает скакать). Любой сбой — nil,
+    /// и остаётся штатное автоопределение (`.notice` об этом ровно одна, на месте вызова);
+    /// язык при этом всё равно перекрывается меткой самого текста в `TranscriptSanitizer`.
+    private func languageProbe(with whisper: WhisperKit, audioPath: String) async -> String? {
+        let windowSeconds = TranscriptMetrics.whisperWindowSeconds
+        guard let duration = Self.audioDuration(audioPath), duration > 0 else { return nil }
+        let start = max(0, min(duration - windowSeconds, duration / 2))
+        let end = min(duration, start + windowSeconds)
+        guard end - start >= 5 else { return nil }
+        // 16 кГц моно — ровно то, что ждёт декодер; читается только окно, не весь файл
+        let samples = await Task.detached(priority: .userInitiated) {
+            try? AudioProcessor.loadAudioAsFloatArray(fromPath: audioPath, startTime: start, endTime: end)
+        }.value
+        guard let samples, samples.count >= 16_000 * 5 else { return nil }
+        // Единственный префилл + один токен вместо полного распознавания окна: язык нужен
+        // только как hint, текст этого окна нам не важен.
+        guard let detected = try? await whisper.detectLangauge(audioArray: samples) else { return nil }
+        let language = detected.language.trimmed
+        guard !language.isEmpty else { return nil }
+        return language
+    }
+
+    /// Длительность уже извлечённого аудиофайла: читается заголовок, без декодирования
+    nonisolated static func audioDuration(_ path: String) -> Double? {
+        guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else { return nil }
+        let rate = file.processingFormat.sampleRate
+        guard rate > 0 else { return nil }
+        return Double(file.length) / rate
+    }
     
     private static func formatAsSRT(transcript: Transcript) -> String {
         var lines: [String] = []
@@ -247,25 +294,66 @@ final class TranscriptionService {
         return String(format: "%02d:%02d:%02d,%03d", hrs, mins, secs, ms)
     }
 
-    /// Сохраняет SRT-сайдкар рядом с видео (тот же формат, что пишет транскрибация) —
-    /// после LLM-правки wiring-агент перезаписывает сайдкар, и следующие прогоны берут
-    /// исправленный текст без повторного запуска Whisper.
+    /// Сохраняет сайдкары рядом с видео: SRT (человеческий артефакт, тот же формат, что
+    /// пишет транскрибация) и JSON `<basename>.shortcast.json` с полными данными —
+    /// `words`, `avgLogprob`, `noSpeechProb`. После LLM-правки/ремонта таймингов wiring
+    /// перезаписывает сайдкары, и следующие прогоны берут исправленный транскрипт
+    /// без повторного запуска Whisper; без JSON пословная разбивка после перезагрузки
+    /// фильма с диска терялась (SRT слов не хранит).
     static func saveSidecar(transcript: Transcript, for videoURL: URL) {
         let srtContent = formatAsSRT(transcript: transcript)
         let candidate = videoURL.deletingPathExtension().appendingPathExtension("srt")
-        
+
         do {
             try srtContent.write(to: candidate, atomically: true, encoding: .utf8)
-            Self.log("saved SRT sidecar to \(candidate.path)")
+            let json = saveJSONSidecar(transcript: transcript, beside: candidate)
+            Self.log("сайдкары записаны: кью \(transcript.segments.count), SRT \(candidate.lastPathComponent), JSON \(json?.lastPathComponent ?? "нет")")
         } catch {
-            Self.log("failed to save sidecar next to video: \(error)")
+            Self.log("запись сайдкара рядом с видео не удалась (\(error)), пишем в кеш")
             // Fallback to cache directory
             if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
                 let fallback = caches.appendingPathComponent(videoURL.lastPathComponent + ".srt")
                 try? srtContent.write(to: fallback, atomically: true, encoding: .utf8)
-                Self.log("saved SRT to fallback cache: \(fallback.path)")
+                let json = saveJSONSidecar(transcript: transcript, beside: fallback)
+                Self.log("сайдкары записаны в кеш: кью \(transcript.segments.count), SRT \(fallback.lastPathComponent), JSON \(json?.lastPathComponent ?? "нет")")
             }
         }
+    }
+
+    /// URL JSON-сайдкара: `<basename>.shortcast.json` рядом с SRT `basename`
+    nonisolated static func jsonSidecarURL(besideSRT srtURL: URL) -> URL {
+        srtURL.deletingPathExtension()
+            .appendingPathExtension("shortcast")
+            .appendingPathExtension("json")
+    }
+
+    /// Запись JSON-сайдкара. Ошибка записи не считается сбоем: SRT остаётся
+    /// рабочим сайдкаром, просто без слов и вероятностей.
+    @discardableResult
+    static func saveJSONSidecar(transcript: Transcript, beside srtURL: URL) -> URL? {
+        let url = jsonSidecarURL(besideSRT: srtURL)
+        guard let data = encodeJSONSidecar(transcript) else {
+            Self.log("JSON-сайдкар не сериализовался: кью \(transcript.segments.count), слова теряются — остаётся только SRT")
+            return nil
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            return url
+        } catch {
+            Self.log("JSON-сайдкар записать не удалось (\(error)): кью \(transcript.segments.count), слова теряются — остаётся только SRT")
+            return nil
+        }
+    }
+
+    nonisolated static func encodeJSONSidecar(_ transcript: Transcript) -> Data? {
+        try? JSONEncoder().encode(transcript)
+    }
+
+    /// Чтение JSON-сайдкара: пословная разбивка и вероятности сохраняются целиком
+    nonisolated static func parseJSONSidecar(at url: URL) -> Transcript? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let transcript = try? JSONDecoder().decode(Transcript.self, from: data) else { return nil }
+        return transcript.segments.isEmpty ? nil : transcript
     }
 
     nonisolated static func log(_ message: String) {
@@ -293,28 +381,46 @@ final class TranscriptionService {
 
     // MARK: - Sidecar discovery + parsing
 
-    /// Looks for `<basename>.srt` / `<basename>.vtt` next to the video.
+    /// Ищет сайдкары рядом с видео (`.srt` / `.vtt`).
+    /// JSON-сайдкар (`<basename>.shortcast.json`) предпочтительнее: в нём есть слова
+    /// и вероятности, а SRT/VTT — только текст и тайминги.
     private static func findSidecar(for videoURL: URL) -> URL? {
+        sidecarCandidates(for: videoURL).first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// Все кандидаты сайдкара в порядке надёжности: JSON рядом, затем SRT и VTT,
+    /// потом фолбэк-кеш
+    nonisolated static func sidecarCandidates(for videoURL: URL) -> [URL] {
         let base = videoURL.deletingPathExtension()
-        for ext in ["srt", "vtt"] {
-            let candidate = base.appendingPathExtension(ext)
-            if FileManager.default.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-        }
-        // Check fallback cache
+        var candidates = [base.appendingPathExtension("shortcast").appendingPathExtension("json")]
+        candidates.append(contentsOf: ["srt", "vtt"].map { base.appendingPathExtension($0) })
         if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            let fallback = caches.appendingPathComponent(videoURL.lastPathComponent + ".srt")
-            if FileManager.default.fileExists(atPath: fallback.path) {
-                return fallback
+            let name = videoURL.lastPathComponent
+            candidates.append(caches.appendingPathComponent(name + ".shortcast.json"))
+            candidates.append(caches.appendingPathComponent(name + ".srt"))
+        }
+        return candidates
+    }
+
+    /// Прогоняет сайдкары по порядку и возвращает первый читаемый: битый JSON не должен
+    /// утянуть фильм в 74-минутный перепрогон Whisper, когда рядом лежит валидный SRT.
+    nonisolated static func loadSidecar(for videoURL: URL) -> Transcript? {
+        for url in sidecarCandidates(for: videoURL) where FileManager.default.fileExists(atPath: url.path) {
+            if let parsed = loadSidecar(at: url), !parsed.segments.isEmpty {
+                return parsed
             }
         }
         return nil
     }
 
+    /// Читает сайдкар по расширению: `.json` — полные данные, иначе SRT/VTT-парсер
+    nonisolated static func loadSidecar(at url: URL) -> Transcript? {
+        url.pathExtension.lowercased() == "json" ? parseJSONSidecar(at: url) : parseSubtitles(at: url)
+    }
+
     /// Parses an `.srt` or `.vtt` file into a `Transcript`. Tolerant of both
     /// `,` and `.` millisecond separators and optional cue indices/headers.
-    static func parseSubtitles(at url: URL) -> Transcript? {
+    nonisolated static func parseSubtitles(at url: URL) -> Transcript? {
         guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
 
         var segments: [TranscriptSegment] = []
@@ -361,7 +467,7 @@ final class TranscriptionService {
     }
 
     /// Parses `HH:MM:SS,mmm` / `MM:SS.mmm` (cue settings after the time ignored).
-    static func timecode(_ raw: String) -> Double? {
+    nonisolated static func timecode(_ raw: String) -> Double? {
         let token = raw.trimmed
             .split(separator: " ").first.map(String.init) ?? raw.trimmed
         let normalized = token.replacingOccurrences(of: ",", with: ".")

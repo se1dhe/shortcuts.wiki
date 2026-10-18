@@ -139,6 +139,9 @@ struct TMDBService {
         return rawKeywords.compactMap { $0["name"] as? String }.filter { !$0.trimmed.isEmpty }
     }
 
+    /// Имена героев фильма, а не актёров: список уходит в стартовую подсказку Whisper
+    /// (`MovieIdentity.characters` → `whisperInitialPrompt`), и фамилии актёров там
+    /// распознаются как реплики — это источник галлюцинаций вида «список имён в титрах».
     private func resolveCast(movieId: Int) async -> [String] {
         guard let request = buildRequest(path: "/movie/\(movieId)/credits", queryItems: [URLQueryItem(name: "language", value: "ru-RU")]) else { return [] }
         guard let (data, _) = try? await URLSession.shared.data(for: request),
@@ -146,7 +149,9 @@ struct TMDBService {
               let castArray = json["cast"] as? [[String: Any]] else {
             return []
         }
-        return castArray.prefix(5).compactMap { $0["name"] as? String }
+        return castArray.prefix(5).compactMap {
+            (($0["character"] as? String) ?? ($0["name"] as? String))?.trimmed
+        }.filter { !$0.isEmpty }
     }
 
     private func resolveDirector(movieId: Int) async -> String? {

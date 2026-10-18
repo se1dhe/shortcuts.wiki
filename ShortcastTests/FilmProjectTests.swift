@@ -196,8 +196,8 @@ struct FilmProjectTests {
         #expect(legacyShape.tagline == nil)
     }
 
-    /// Форма арки ДО полей заземления (introQuote/wordlessSpans/textsGrounded) — только
-    /// те ключи, что писались в JSON ранее: декодер обязан принять её с дефолтами.
+    /// Форма арки ДО полей заземления (introQuote/introThesis/wordlessSpans/textsGrounded) —
+    /// только те ключи, что писались в JSON ранее: декодер обязан принять её с дефолтами.
     private struct LegacyArcPayload: Encodable {
         let id: String
         let movieTitle: String
@@ -233,6 +233,8 @@ struct FilmProjectTests {
         let decoded = try JSONDecoder().decode(LongformNarrativeArc.self, from: legacyData)
 
         #expect(decoded.introQuote == nil)
+        // легаси-арка до появления интро-тезиса: decodeIfPresent, а не падение декодера
+        #expect(decoded.introThesis == nil)
         #expect(decoded.wordlessSpans.isEmpty)
         #expect(decoded.textsGrounded == false)
         #expect(decoded.cultMoments.isEmpty)
@@ -241,13 +243,38 @@ struct FilmProjectTests {
         // Roundtrip уже с новыми полями: значения сохраняются дословно
         var grounded = decoded
         grounded.introQuote = "в любой игре всегда есть соперник"
+        grounded.introThesis = "Случайность — это маска выбора, который ты уже сделал."
         grounded.wordlessSpans = [TimeSegment(start: 4000.0, end: 4020.0)]
         grounded.textsGrounded = true
 
         let restored = try JSONDecoder().decode(LongformNarrativeArc.self, from: try JSONEncoder().encode(grounded))
         #expect(restored == grounded)
         #expect(restored.introQuote == "в любой игре всегда есть соперник")
+        #expect(restored.introThesis == "Случайность — это маска выбора, который ты уже сделал.")
         #expect(restored.wordlessSpans == [TimeSegment(start: 4000.0, end: 4020.0)])
         #expect(restored.textsGrounded == true)
+    }
+
+    @Test("Пустой интро-тезис не добавляет в архив ключ: форма JSON не менялась")
+    func testNilIntroThesisWritesNoKey() throws {
+        let arc = LongformNarrativeArc(
+            id: "arc-nil",
+            movieTitle: "Фильм",
+            concept: ThematicConcept(
+                word: "Судьба",
+                tagline: "Случайных встреч не бывает.",
+                philosophicalPremise: "Каждый выбор предопределён.",
+                suggestedTitle: "Ты когда-нибудь задумывался?"
+            ),
+            acts: [LongformAct(type: .hook, title: "Т", dramaticBeat: "Б",
+                               segments: [TimeSegment(start: 10.0, end: 70.0)])],
+            summary: "С",
+            introQuote: "реплика из монтажа"
+        )
+        let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(arc)) as? [String: Any]
+        #expect(object?["introQuote"] as? String == "реплика из монтажа")
+        // nil поле не должно появляться в архиве как null — иначе его отсутствие в легаси
+        // файлах и «пустое» значение нового файла стали бы разными случаями
+        #expect(object?["introThesis"] == nil)
     }
 }

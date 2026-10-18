@@ -21,6 +21,12 @@ struct SceneCandidate: Equatable, Sendable {
     var range: TimeSegment
     var duration: Double
     var wordsPerSecond: Double
+    /// Доля хронометража сцены, покрытая речью (0…1). Считается в `make` — едином источнике
+    /// полей кандидата, — поэтому и меню акта, и экспансия культ-моментов получают её бесплатно,
+    /// а гейт `LongformNarrativeDirector.minClipSpeechCoverage` опирается на одно число.
+    /// Дефолт 0.0 существует только для литералов в тестах: настоящий кандидат без покрытия
+    /// неотличим от молчаливого, и это ровно тот дефект, который поле закрывает.
+    var speechCoverage: Double = 0.0
     var preview: String          // ≤ 200 символов диалога
     var cultMomentIndexes: [Int] // индексы в массиве культ-моментов (K-ids)
     var score: Double            // механический скор скорера (в промпт НЕ сериализуется)
@@ -93,8 +99,10 @@ struct EssayOutlineModel: Sendable, Equatable {
 // MARK: - Единая механика полей кандидата
 
 extension SceneCandidate {
-    /// Превью, плотность речи и культ-индексы обязаны считаться одинаково у меню
-    /// директора и у экспансии культ-моментов — единая точка правды для обоих.
+    /// Превью, плотность речи, доля речи и культ-индексы обязаны считаться одинаково у меню
+    /// директора и у экспансии культ-моментов — единая точка правды для обоих. Покрытие
+    /// считается по всему транскрипту (`TranscriptMetrics.coverage`), а не по пересекающим
+    /// репликам: молчаливая часть кадра обязана оставаться в знаменателе.
     static func make(
         id: Int,
         range: TimeSegment,
@@ -118,6 +126,7 @@ extension SceneCandidate {
             range: range,
             duration: range.duration,
             wordsPerSecond: range.duration > 0 ? Double(wordCount) / range.duration : 0.0,
+            speechCoverage: TranscriptMetrics.coverage(segments: segments, in: range.start ... range.end),
             preview: preview,
             cultMomentIndexes: cultIndexes,
             score: score,

@@ -102,6 +102,14 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
         let introPadding: Double = audioSettings.coldOpenEnabled ? 2.5 : 0.0
         var insertTime = CMTime(seconds: introPadding, preferredTimescale: 600)
         var timedPhrases: [TimedSubtitlePhrase] = []
+        // Счётчики деградации субтитров: печатаются ровно одной `.notice` каждый (см. ниже)
+        var projectedPhrases = 0
+        var phrasesWithoutWords = 0
+        // Из них реплики Whisper, у которых ВСЕ слова легли за границу сцены (дрейф таймингов):
+        // до F-фикса они молча исчезали из субтитров, теперь идут символьной веткой фолбэка
+        var phrasesStrippedOfAudibleWords = 0
+        var touchedWordlessPhrases = 0
+        var wordlessClippedPhrases = 0
         var droppedWordlessPhrases = 0
         var sceneCutPoints: [Double] = [introPadding]
         var cutTransitions: [LongformCutTransition] = []
@@ -151,23 +159,51 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
                 }
 
                 let insertedStart = insertTime.seconds
-                let insertedEnd = insertedStart + segment.duration
 
                 // Сопоставляем фразы из транскрипта с новым таймлайном
                 let matchingSegments = transcript.segments.filter {
                     $0.end > segment.start && $0.start < segment.end
                 }
                 for s in matchingSegments {
-                    // Безмолвный финал остаётся безмолвным: субтитр из garbage-распознавания
-                    // внутри wordlessSpans не сжигаем
-                    if arc.wordlessSpans.contains(where: { $0.end > s.start && $0.start < s.end }) {
+                    // Аффинная проекция реплики ВМЕСТЕ с пословными таймингами: экранная
+                    // разбивка держится реальной речи, а не числа символов
+                    guard let projected = Self.projectPhrase(
+                        s,
+                        clip: segment,
+                        insertedStart: insertedStart
+                    ) else { continue }
+                    projectedPhrases += 1
+                    if projected.words.isEmpty {
+                        // Разбивка деградирует до символьной ветки: либо SRT/VTT-сайдкар без
+                        // слов, либо Whisper-реплика, у которой все слова легли за границу сцены
+                        phrasesWithoutWords += 1
+                        if !s.words.isEmpty { phrasesStrippedOfAudibleWords += 1 }
+                    }
+
+                    // Безмолвный финал остаётся безмолвным, но раньше одно КАСАНИЕ wordlessSpans
+                    // сжигало всю реплику. Теперь молчание вырезается из тайминга; целиком
+                    // отбрасываем только то, где озвученный остаток короче порога
+                    let touchesWordless = arc.wordlessSpans.contains(where: {
+                        $0.end > projected.start && $0.start < projected.end
+                    })
+                    guard touchesWordless else {
+                        timedPhrases.append(projected)
+                        continue
+                    }
+                    touchedWordlessPhrases += 1
+                    let portions = Self.voicedPortions(
+                        of: projected.start...projected.end,
+                        excluding: arc.wordlessSpans,
+                        minVoicedFragment: Self.minVoicedFragmentSeconds
+                    )
+                    guard !portions.isEmpty else {
                         droppedWordlessPhrases += 1
                         continue
                     }
-                    let phraseStart = max(insertedStart, insertedStart + (s.start - segment.start))
-                    let phraseEnd = min(insertedEnd, insertedStart + (s.end - segment.start))
-                    if phraseEnd > phraseStart {
-                        timedPhrases.append(TimedSubtitlePhrase(start: phraseStart, end: phraseEnd, text: s.text))
+                    for portion in portions {
+                        guard let piece = Self.phrase(projected, clippedTo: portion) else { continue }
+                        timedPhrases.append(piece)
+                        wordlessClippedPhrases += 1
                     }
                 }
 
@@ -175,8 +211,16 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
             }
         }
 
-        if droppedWordlessPhrases > 0 {
-            Self.logger.notice("субтитры: \(droppedWordlessPhrases, privacy: .public) фраз(ы) отброшено в \(arc.wordlessSpans.count, privacy: .public) безмолвных интервалах — озвучка Whisper там не сжигается")
+        // Ровно одна notice на случай деградации — и печатается на каждом прогоне, где молчание
+        // вообще было: молчание в эфире зритель меряет глазами, числа нужны всегда. Пустой
+        // случай (ни одного интервала, ни одного отбрасывания) молчит: «отброшено 0 из 0» —
+        // это шум, а не зафиксированная деградация.
+        if !arc.wordlessSpans.isEmpty || touchedWordlessPhrases > 0
+            || droppedWordlessPhrases > 0 || wordlessClippedPhrases > 0 {
+            Self.logger.notice("субтитры: отброшено \(droppedWordlessPhrases, privacy: .public) из \(touchedWordlessPhrases, privacy: .public) фраз(ы), зацепивших \(arc.wordlessSpans.count, privacy: .public) безмолвных интервалов — молчание вырезано из тайминга \(wordlessClippedPhrases, privacy: .public) порций, порог озвученного остатка \(Self.minVoicedFragmentSeconds, privacy: .public) с")
+        }
+        if phrasesWithoutWords > 0 {
+            Self.logger.notice("субтитры: у \(phrasesWithoutWords, privacy: .public) из \(projectedPhrases, privacy: .public) фраз(ы) нет пословных таймингов — экранная разбивка деградирует до символьной ветки: SRT/VTT-сайдкар без слов \(phrasesWithoutWords - phrasesStrippedOfAudibleWords, privacy: .public), реплик, потерявших все слышимые слова из-за дрейфа таймингов \(phrasesStrippedOfAudibleWords, privacy: .public) (окно пересекает сцену, а все `word.start/word.end` легли за её границы)")
         }
 
         // Кинематографический хвост послевкусия (Outro Tail): 4.0 секунды черного экрана
@@ -340,7 +384,11 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
         instruction.layerInstructions = [layerInstruction]
         videoComposition.instructions = [instruction]
 
-        // Накладываем оверлей Shortcast Cinema (титульная карточка темы, ритмичные субтитры, карточки актов, вспышка логотипа и водяной знак)
+        // Накладываем оверлей Shortcast Cinema (титульная карточка темы с тезисом, субтитры
+        // по словам, вспышка логотипа и водяной знак). Карточки актов в кадр не выводятся,
+        // но `acts`/`actStartTimes` остаются частью контракта оверлея.
+        // `introThesis` обязан дойти до карточки: без него интро деградировало бы на тезис
+        // концепта даже тогда, когда стадия заземления текстов уже собрала Thesis эссе.
         let overlayLayer = await subtitleRenderer.makeOverlayLayer(
             renderSize: renderSize,
             concept: concept,
@@ -349,7 +397,7 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
             actStartTimes: actStartTimes,
             totalDuration: totalDuration,
             movieTitle: arc.movieTitle,
-            introQuote: arc.introQuote
+            introThesis: arc.introThesis
         )
 
         // Подложка глубокого чёрного цвета (YUV Black Fix — предотвращает появление зелёных полос)
@@ -503,6 +551,193 @@ final class LongformPipelineCoordinator: LongformPipelineCoordinating, Sendable 
             thumbnailURL: thumbnailURL,
             thumbnailFrameTime: thumbnailFrameTime
         )
+    }
+
+    // MARK: - Таймлайн субтитров: чистые `static` (тестируются без AVFoundation)
+
+    /// Озвученный остаток короче этой величины показывать нечем: на экране мелькнула бы вспышка
+    /// на доли секунды. Этот же порог печатается в notice деградации — второй копии числа нет.
+    static let minVoicedFragmentSeconds: Double = 0.4
+
+    /// Аффинная проекция реплики транскрипта в таймлайн эссе: `clip` — интервал сцены в фильме,
+    /// `insertedStart` — куда она легла на таймлайне. Та же математика, что в цикле сборки
+    /// (`insertedStart + (start − clip.start)`), но применённая к `segment.words` и обрезанная
+    /// по клипу: слово, начавшееся за границей сцены, на экран не выходит — зритель его не слышал.
+    ///
+    /// Инварианты: `start ≥ insertedStart`, `end ≤ insertedStart + clip.duration`, а если слова
+    /// есть и они слышны — `words` непусты и текст фразы собран из этих же слов.
+    /// `nil` — реплика целиком легла за пределы сцены либо схлопнута DTW в одну точку.
+    /// Реплика с окном внутри сцены, но БЕЗ слышимых слов (дрейф пословных таймингов) теряет
+    /// слова, а не текст: она уходит в ту же ветку, что SRT-сайдкар без слов, и считается
+    /// в единственной notice деградации — молчаливая потеря кью была хуже неточной кью.
+    static func projectPhrase(
+        _ segment: TranscriptSegment,
+        clip: TimeSegment,
+        insertedStart: Double
+    ) -> TimedSubtitlePhrase? {
+        let clipDuration = max(0.0, clip.end - clip.start)
+        guard clipDuration > 0 else { return nil }
+        let insertedEnd = insertedStart + clipDuration
+
+        // Проекция интервала самой реплики, обрезанная по вставке сцены
+        let windowStart = min(max(insertedStart + (segment.start - clip.start), insertedStart), insertedEnd)
+        let windowEnd = min(max(insertedStart + (segment.end - clip.start), insertedStart), insertedEnd)
+        guard windowEnd > windowStart else { return nil }
+
+        let cleanText = segment.text.trimmed
+        guard !cleanText.isEmpty else { return nil }
+        let window = windowStart...windowEnd
+
+        guard !segment.words.isEmpty else {
+            // SRT/VTT-сайдкар без слов: берём тайминг реплики целиком, разбивку сделает
+            // символьная ветка фолбэка в отрисовщике
+            return TimedSubtitlePhrase(start: windowStart, end: windowEnd, text: cleanText)
+        }
+
+        let kept = clipWords(segment.words, through: window, audibleWithin: clip.start...clip.end) {
+            insertedStart + ($0 - clip.start)
+        }
+        guard !kept.isEmpty else {
+            return TimedSubtitlePhrase(start: windowStart, end: windowEnd, text: cleanText)
+        }
+        return speechPhrase(from: kept, parentText: cleanText, window: window, maxEnd: insertedEnd)
+    }
+
+    /// Общая клиппинг-математика субтитров: снять пустые токены → оставить слышимые
+    /// (пересекающие `audibleWithin` в ИСХОДНЫХ таймингах) → отобразить `map` на таймлайн →
+    /// клампнуть в `window` → отсортировать по стартам. Её вызывают проекция реплики в таймлайн
+    /// эссе и срез фразы по озвученному интервалу: формула жила в двух копиях, и фикс
+    /// «призрачных слов» (кламп внутри клипа) приезжал только в одну из них.
+    private static func clipWords(_ words: [WordTimestamp], through window: ClosedRange<Double>,
+                                  audibleWithin source: ClosedRange<Double>,
+                                  map: (Double) -> Double) -> [WordTimestamp] {
+        var kept: [WordTimestamp] = []
+        for word in words {
+            guard !word.word.trimmed.isEmpty else { continue }
+            // слово целиком за границей слышимого интервала: зритель его не слышал
+            guard word.end > source.lowerBound, word.start < source.upperBound else { continue }
+            let start = min(max(map(word.start), window.lowerBound), window.upperBound)
+            let end = min(max(map(word.end), window.lowerBound), window.upperBound)
+            guard end >= start else { continue }
+            kept.append(WordTimestamp(word: word.word, start: start, end: end))
+        }
+        kept.sort { $0.start < $1.start }
+        return kept
+    }
+
+    /// Фраза по отклипанным словам: тайминг по речи, а не по «широкому» окну Whisper-сегмента —
+    /// именно из-за окна кью и разъезжались с голосом. Хвост (`last.end`) не режется: предельная
+    /// кламп-граница окна уже учтена при клипе каждого слова, остаётся лишь потолок вставки.
+    /// `nil` — слова схлопнуты DTW в одну точку либо текст порции не собрался.
+    private static func speechPhrase(from words: [WordTimestamp], parentText: String,
+                                     window: ClosedRange<Double>, maxEnd: Double) -> TimedSubtitlePhrase? {
+        guard let first = words.first, let last = words.last else { return nil }
+        let end = min(last.end > first.start ? last.end : window.upperBound, maxEnd)
+        guard end > first.start else { return nil }
+        let text = TimedSubtitlePhrase.displayText(of: words, parent: parentText)
+        guard !text.isEmpty else { return nil }
+        return TimedSubtitlePhrase(start: first.start, end: end, text: text, words: words)
+    }
+
+    /// Вычитание безмолвных интервалов из тайминга фразы. Раньше достаточно было ОДНОГО
+    /// касания `wordlessSpans`, чтобы реплика пропала целиком; теперь возвращаются озвученные
+    /// части, а фрагменты короче `minVoicedFragment` склеиваются с соседом — но только если
+    /// молчание между ними тоже короче порога (иначе субтитр раздулся бы через всю тихую сцену).
+    /// Пустой список — показывать нечего: фраза целиком провалилась в тишину
+    /// (или озвученный остаток суммарно короче порога) — вызывающий её отбрасывает и считает.
+    static func voicedPortions(
+        of phrase: ClosedRange<Double>,
+        excluding spans: [TimeSegment],
+        minVoicedFragment: Double
+    ) -> [ClosedRange<Double>] {
+        let lower = min(phrase.lowerBound, phrase.upperBound)
+        let upper = max(phrase.lowerBound, phrase.upperBound)
+        guard upper > lower, minVoicedFragment > 0 else { return [] }
+
+        // Нормализуем и сливаем пересекающиеся интервалы молчания
+        let blockers = spans
+            .map { TimeSegment(start: min($0.start, $0.end), end: max($0.start, $0.end)) }
+            .filter { $0.end > lower && $0.start < upper }
+            .sorted { $0.start < $1.start }
+        var merged: [TimeSegment] = []
+        for span in blockers {
+            if let last = merged.last, span.start <= last.end {
+                merged[merged.count - 1] = TimeSegment(start: last.start, end: max(last.end, span.end))
+            } else {
+                merged.append(span)
+            }
+        }
+
+        var fragments: [ClosedRange<Double>] = []
+        var cursor = lower
+        for span in merged {
+            if span.start > cursor {
+                fragments.append(cursor...min(span.start, upper))
+            }
+            cursor = min(max(cursor, span.end), upper)
+        }
+        if cursor < upper {
+            fragments.append(cursor...upper)
+        }
+        guard !fragments.isEmpty else { return [] }
+
+        // Озвученный остаток суммарно короче порога — реплику не показать
+        let voicedTotal = fragments.reduce(0.0) { $0 + ($1.upperBound - $1.lowerBound) }
+        guard voicedTotal >= minVoicedFragment else { return [] }
+
+        var stitched: [ClosedRange<Double>] = []
+        var index = 0
+        while index < fragments.count {
+            let fragment = fragments[index]
+            index += 1
+            let duration = fragment.upperBound - fragment.lowerBound
+            guard duration < minVoicedFragment else {
+                stitched.append(fragment)
+                continue
+            }
+            // короткая щепка доклеивается назад, если молчание до неё короче порога
+            if let last = stitched.last, fragment.lowerBound - last.upperBound <= minVoicedFragment {
+                stitched[stitched.count - 1] = last.lowerBound...fragment.upperBound
+                continue
+            }
+            // иначе — вперёд, по тому же правилу
+            if index < fragments.count, fragments[index].lowerBound - fragment.upperBound <= minVoicedFragment {
+                let next = fragments[index]
+                stitched.append(fragment.lowerBound...next.upperBound)
+                index += 1
+                continue
+            }
+            // щепка вдали от речи: показывать её смысла нет, и вместе с интервалом за кадр
+            // уходит её текст — `phrase(clippedTo:)` собирает порцию только из слов диапазона,
+            // «дотянуть» слова щепки к соседней порции нечем: соседняя порция — другой
+            // фрагмент речи, и её окно молчанием не размечено
+        }
+        return stitched
+    }
+
+    /// Часть спроецированной фразы, попавшая в озвученный интервал: слова и текст
+    /// пересобираются по словам внутри диапазона, поэтому субтитр не висит на вырезанном
+    /// молчании и не показывает реплику, которую в этом окне не слышно. Клиппинг тех же
+    /// слов, что и при проекции в таймлайн, — общий `clipWords`, двух копий формулы нет.
+    static func phrase(
+        _ phrase: TimedSubtitlePhrase,
+        clippedTo range: ClosedRange<Double>
+    ) -> TimedSubtitlePhrase? {
+        let lower = max(range.lowerBound, phrase.start)
+        let upper = min(range.upperBound, phrase.end)
+        guard upper > lower else { return nil }
+
+        guard !phrase.words.isEmpty else {
+            // Слов нет (SRT-сайдкар): разбить текст по таймингу нечем — показываем его целиком
+            let text = phrase.text.trimmed
+            guard !text.isEmpty else { return nil }
+            return TimedSubtitlePhrase(start: lower, end: upper, text: text)
+        }
+
+        let window = lower...upper
+        let kept = clipWords(phrase.words, through: window, audibleWithin: window, map: { $0 })
+        guard !kept.isEmpty else { return nil }
+        return speechPhrase(from: kept, parentText: phrase.text, window: window, maxEnd: upper)
     }
 
     /// Exports the final composition with a compatible retry path. Some long HEVC

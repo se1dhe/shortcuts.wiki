@@ -196,8 +196,11 @@ struct DefaultLongformDescriptionGenerator: LongformDescriptionGenerating {
         }
         sections.append(manifesto)
 
-        // 1.5 Проверенная транскриптом реплика с атрибуцией — ровно то, что на интро-карточке;
-        // без подтверждённой строки выдуманная «цитата» в описание не попадает
+        // 1.5 Проверенная транскриптом реплика с атрибуцией — дословная цитата честна именно
+        // в описании; `introQuote` остаётся её единственным источником. На экране с этого
+        // раунда живёт другое поле — `arc.introThesis` (философский тезис, парафраз разрешён),
+        // и в описание он сознательно НЕ попадает: две строки не должны подменять друг друга.
+        // Без подтверждённой реплики выдуманная «цитата» в описание не идёт.
         let verifiedQuote = (arc.introQuote ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "«»\"\" \n\t"))
         if !verifiedQuote.isEmpty {
             let attribution = isKnownMovie ? " — из фильма «\(movieTitle)»" : ""

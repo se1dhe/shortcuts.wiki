@@ -10,10 +10,25 @@ struct EssayActCompositionService: Sendable {
 
     static let requestTimeoutSeconds: TimeInterval = 120   // на один акт
     static let maxMenuCandidates = 20
+    /// Мера №1 — СЫРОЙ хронометраж (сумма длительностей клипов). Коридор меню/валидатора
+    /// живёт именно в этих единицах: дискретные сцены не складываются ровно в 100% бюджета,
+    /// поэтому нижний пол 0.85, а верх 1.05 — `780×1.05 = 819с` + механический хвост ≤ 45с
+    /// ⇒ эссе остаётся в коридоре 8–15 мин (≤900с).
     static let budgetFillMinimum = 0.85
-    /// Дискретные сцены не складываются ровно в 100% бюджета: без запаса 85–100% недостижим.
-    /// 780×1.05 = 819с + механический хвост ≤ 45с ⇒ эссе остаётся в коридоре 8–15 мин (≤900с).
     static let budgetFillMaximum = 1.05
+    /// Мера №2 — ОЗВУЧЕННЫЕ секунды (хронометраж × доля речи). Пол другой единицы и другого
+    /// порядка: гейт меню требует ≥ 35% речи от каждого клипа
+    /// (`LongformNarrativeDirector.minClipSpeechCoverage`), поэтому акт, собранный ровно на
+    /// полу, даёт 0.85 × 0.35 ≈ 0.30 бюджета озвучки, а «85% бюджета по озвучке» (прежний
+    /// `budgetFillMinimum` в этом качестве) на фильме с долей речи 10–50% арифметически
+    /// недостижим — ветка «недобор по озвучке» срабатывала на всех четырёх актах всегда и
+    /// гоняла пустую доборку (замер «Бегущий по лезвию 2049»: 952с речи на 9827.9с фильма,
+    /// покрытие 0.10).
+    /// 0.40 = среднее покрытие клипов акта ≈ 0.47 (0.40 / 0.85): достижимо на плотных
+    /// диалоговых островах (замер: 66/50/44/44/38с речи) и всё ещё ниже замеренной деградации
+    /// прогона 2026-10-18 (477с тишины из 758с эфира ⇒ озвучка 0.37 бюджета) — то есть сигнал
+    /// жив, а не константа «всегда красное».
+    static let voicedFillMinimum = 0.40
     static let overlapBufferSeconds = 25.0   // паритет с LongformNarrativeDirector.overlapsAny
     static let menuCharBudget = 6_500
     static let windowedContextChars = 2_000
@@ -21,6 +36,22 @@ struct EssayActCompositionService: Sendable {
     /// и включение-подобия), при которой тэглайн считается переписанным, а не новым.
     static let taglineSimilarityReject = 0.5
     static let taglineMaximumCharacters = 60
+    /// Правило 10 (разброс): хронологический пропуск между клипами одного акта длиннее этого
+    /// предела — поздний клип снимается (акт монтажно срывается в другую часть фильма).
+    /// Замер прогона 2026-10-18: соседние клипы акта стояли в 1728с друг от друга.
+    static let maxInterSceneGapSeconds = 240.0
+    /// Правило 11 (тема): доля ОЗВУЧЕННЫХ секунд акта, в которых лексема темы встречается
+    /// ХОТЯ БЫ РАЗ (озвученные = длительность × доля речи, молчание в знаменатель не входит).
+    /// Перекалибровано с 0.60: прежняя мера считала долю ВСЕХ слов с лексемой темы, а типичный
+    /// диалог даёт 5–20% таких слов ⇒ порог был недостижим и резал бы каждый акт. Даже новая
+    /// мера честна только как «большинство»: 0.50 = «в большинстве озвученных секунд тема
+    /// звучит». Меню и цепочка директора скорятся по лексемам темы
+    /// (`extractThematicKeywords`), поэтому кандидат без единого вхождения не конкурентен, и
+    /// порог снимает ровно тот монтаж, где модель взяла сюжетно чужие сцены.
+    static let themeVoicedFloor = 0.50
+    /// Пол речи для докидки правила 5 — тот же, что у меню и цепочки директора:
+    /// добор акта не имеет права докупать тишину.
+    static let topUpSpeechCoverageFloor = LongformNarrativeDirector.minClipSpeechCoverage
 
     private static let logger = Logger(subsystem: "app.shortcast", category: "EssayActComposition")
     private static let maxAttempts = 3
@@ -214,8 +245,11 @@ struct EssayActCompositionService: Sendable {
         }
         for candidate in candidates {
             let range = candidate.range
+            // Доля речи в клипе печатается для LLM обязательно: без неё модель не видит,
+            // что берёт 60с тишины вместо 60с диалога, а механика уже отсеяла такое меню.
             var line = "[\(candidate.id)] [\(timestamp(range.start, useHours: useHours))-\(timestamp(range.end, useHours: useHours))] "
-                + "(\(Int(range.duration.rounded()))с, \(String(format: "%.1f", candidate.wordsPerSecond)) сл/с) "
+                + "(\(Int(range.duration.rounded()))с, \(String(format: "%.1f", candidate.wordsPerSecond)) сл/с, "
+                + "речь \(Int((candidate.speechCoverage * 100).rounded()))%) "
                 + previewLine(candidate.preview)
             for index in candidate.cultMomentIndexes where cultMoments.indices.contains(index) {
                 line += " КУЛЬТ K\(index + 1)"
@@ -254,27 +288,42 @@ struct EssayActCompositionService: Sendable {
 
     /// Жёсткая механическая валидация выбора LLM — правила §3 по порядку:
     /// (1) существование id + дубликаты; (2) культ-флаги: вставка расширенного кандидата
-    /// в хронологическую позицию, если суммарно ≤ budgetFillMaximum бюджета; (3) дедуп
-    /// пересечений с буфером 25с; (4) переполнение — снос с конца порядка LLM, кроме
-    /// единственного носителя K-флага; (5) недобор < 85% —
-    /// докидка по score desc; (6) финальная завершённость мысли акта 4; (8) хронологический
-    /// порядок склейки внутри акта (акты I–III по старту сцены, финал акта 4 закреплён в хвосте).
+    /// в хронологическую позицию, если суммарно ≤ budgetFillMaximum СЫРОГО хронометража;
+    /// (3) дедуп пересечений с буфером 25с; (4) переполнение — снос с конца порядка LLM, кроме
+    /// единственного носителя K-флага; (5) недобор < `budgetFillMinimum` СЫРОГО хронометража —
+    /// докидка по score desc из кандидатов не ниже речевого пола; (6) финальная завершённость
+    /// мысли акта 4; (8) хронологический порядок склейки внутри акта (акты I–III по старту
+    /// сцены, финал акта 4 закреплён в хвосте); (10) разброс — пропуск больше
+    /// `maxInterSceneGapSeconds` снимает поздний клип; (11) тема — лексема темы обязана
+    /// встречаться хотя бы раз минимум в `themeVoicedFloor` доли ОЗВУЧЕННЫХ секунд акта.
+    /// Единицы измерения: правила 2/4/5/10 и `filledPercent` считаются СЫРЫМ хронометражом
+    /// (сумма длительностей), правило 11 — ОЗВУЧЕННЫМИ секундами в числителе/знаменателе меры,
+    /// а его guard неразъезжаемости — тем же сырым порогом, что и коридор. Оркестратор
+    /// (`EssayDirectorService`) сверх этого сверяет акт с `voicedFillMinimum` — другой мерой.
     /// Валидатор никогда не изобретает таймкоды и не пересекает границы (правило 7 — они уже нарезаны).
     /// `sceneTexts` (id → полный текст сцены) нужен правилу 6: превью кандидата обрезано
     /// на 200 символах и почти всегда «незавершено» само по себе. `conceptTagline` и
     /// `takenTaglines` (дефолты сохраняют компиляцию старых тестов) нужны правилу 9: тэглайн акта
     /// обязан описывать его сцены, а не пересказывать слоган темы или подзаголовок соседа.
+    /// `theme` (nil = правило 11 молчит) нужно правилу 11: лексемы берутся из
+    /// `LongformNarrativeDirector.extractThematicKeywords`, второй словарь не заводится.
+    /// Снятое считается РАЗНЫМИ счётчиками: `dropped` — только несуществующие/дублирующиеся id,
+    /// `droppedScattered` и `droppedThemed` — снятия правил 10 и 11; отчёт обязан называть
+    /// причину, а не сводить три разных дефекта к «отброшено невалидных id».
     static func validate(selection: ActCompositionSelection?, candidates: [SceneCandidate],
                          cultMoments: [CultMoment], budget: Double, actType: LongformActType,
                          sceneTexts: [Int: String] = [:], conceptTagline: String? = nil,
-                         takenTaglines: Set<String> = [])
-        -> (segments: [TimeSegment], tagline: String?, dropped: Int, filledPercent: Double)? {
+                         takenTaglines: Set<String> = [], theme: ThematicConcept? = nil)
+        -> (segments: [TimeSegment], tagline: String?, dropped: Int, filledPercent: Double,
+            droppedScattered: Int, droppedThemed: Int)? {
         guard let selection, budget > 0 else { return nil }
         let byID = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         // (1) существование id; дубликат живёт первым вхождением
         var order: [SceneCandidate] = []
         var dropped = 0
+        var droppedScattered = 0
+        var droppedThemed = 0
         var seen = Set<Int>()
         for id in selection.orderedSceneIDs {
             guard let candidate = byID[id], seen.insert(id).inserted else {
@@ -301,7 +350,7 @@ struct EssayActCompositionService: Sendable {
             guard !order.contains(where: { $0.id == carrier.id }) else { continue }
             let currentTotal = order.reduce(0.0) { $0 + $1.duration }
             guard currentTotal + carrier.duration <= budget * budgetFillMaximum else {
-                Self.logger.notice("validate: культ-сцена K\(k, privacy: .public) не влезает в бюджет — флаг сброшен")
+                Self.logger.notice("validate: культ-сцена K\(k, privacy: .public) не влезает в потолок \(Int((budgetFillMaximum * 100).rounded()), privacy: .public)% сырого хронометража (было \(Int(currentTotal), privacy: .public)с + \(Int(carrier.duration), privacy: .public)с при бюджете \(Int(budget), privacy: .public)с) — флаг сброшен")
                 continue
             }
             let position = order.firstIndex { $0.range.start > carrier.range.start } ?? order.count
@@ -334,11 +383,17 @@ struct EssayActCompositionService: Sendable {
         }
         guard !order.isEmpty else { return nil }
 
-        // (5) недобор: докидка по score desc из невыбранных, без пересечений и перелёта
+        // (5) недобор: докидка по score desc из невыбранных, без пересечений и перелёта.
+        // Единица — СЫРОЙ хронометраж (та же, что у правил 2/4 и коридора промпта): `total`
+        // считается по длительностям клипов. Речевой пол у докидки другой и строже
+        // (`topUpSpeechCoverageFloor`): добор закрывает бюджет ДИАЛОГОМ, а не тишиной
+        // (молчаливые шоты меню не показывает, но добор шёл бы прямо в монтаж).
+        // Недобор по ОЗВУЧКЕ — отдельная мера (`voicedFillMinimum`), её сверяет оркестратор.
         if total < budget * budgetFillMinimum {
             let usedIDs = Set(order.map(\.id))
             let pool = candidates
                 .filter { !usedIDs.contains($0.id) }
+                .filter { $0.speechCoverage >= Self.topUpSpeechCoverageFloor }
                 .sorted {
                     if $0.score != $1.score { return $0.score > $1.score }
                     return $0.id < $1.id
@@ -390,10 +445,37 @@ struct EssayActCompositionService: Sendable {
         }
         order = chronological
 
+        // (10) разброс: хронология без соседства — это не акт, а нарезка по всему фильму.
+        let scatter = Self.dropScatteredScenes(order, budget: budget, actType: actType)
+        for reason in scatter.notices {
+            Self.logger.notice("\(reason, privacy: .public)")
+        }
+        droppedScattered = scatter.dropped
+        order = scatter.kept
+        total = order.reduce(0.0) { $0 + $1.duration }
+
+        // (11) тема: лексема темы обязана звучать хотя бы раз в большинстве ОЗВУЧЕННЫХ секунд.
+        // В production ветку вызывает `EssayDirectorService`, передавая `theme: concept`.
+        if let theme {
+            let offTheme = Self.dropOffThemeScenes(order,
+                                                   texts: sceneTexts,
+                                                   keywords: LongformNarrativeDirector.extractThematicKeywords(for: theme),
+                                                   budget: budget,
+                                                   actType: actType)
+            for reason in offTheme.notices {
+                Self.logger.notice("\(reason, privacy: .public)")
+            }
+            droppedThemed = offTheme.dropped
+            order = offTheme.kept
+            total = order.reduce(0.0) { $0 + $1.duration }
+        }
+
         let segments = order.map { TimeSegment(start: $0.range.start, end: $0.range.end) }
         let tagline = sanitizeTagline(selection.tagline, conceptTagline: conceptTagline,
                                       taken: takenTaglines)
-        return (segments, tagline, dropped, total / budget)
+        // `filledPercent` — СЫРАЯ мера (total / бюджет): озвученные секунды считает
+        // оркестратор по `voicedFillMinimum`, вторая единица в одном поле путает отчёт.
+        return (segments, tagline, dropped, total / budget, droppedScattered, droppedThemed)
     }
 
     /// Хронологический порядок склейки сегментов акта (правило 8): сортировка по старту сцены,
@@ -443,12 +525,150 @@ struct EssayActCompositionService: Sendable {
     }
 
     /// Строка переполнения, которое нечем снять: числа обязательны, формат — один вызов на
-    /// событие (статик, чтобы тесты проверяли строку без os_log).
+    /// событие (статик, чтобы тесты проверяли строку без os_log). Единица — СЫРОЙ хронометраж
+    /// (сумма длительностей клипов), поэтому она названа в строке: без названия строку читают
+    /// как «озвучку» и не понимают, откуда взялся перелёт.
     static func overfillNotice(total: Double, budget: Double, protectedIDs: [Int]) -> String {
         let percent = Int((total / budget * 100).rounded())
         let ceiling = Int((budgetFillMaximum * 100).rounded())
         let kept = protectedIDs.sorted().map(String.init).joined(separator: ",")
-        return "validate: переполнение \(percent)% при потолке \(ceiling)% — единственный носитель K [\(kept)] не снят"
+        return "validate: переполнение \(percent)% сырого хронометража (\(Int(total))с при бюджете \(Int(budget))с) "
+            + "при потолке \(ceiling)% — единственный носитель K [\(kept)] не снят"
+    }
+
+    // MARK: - Правило 10 (разброс) и правило 11 (тема) — чистые статики
+
+    /// Правило 10: в хронологическом порядке акта пропуск между концом предыдущего клипа и
+    /// стартом следующего длиннее `maxInterSceneGapSeconds` — поздний клип снимается, но только
+    /// если акт после снятия не проседает ниже `budgetFillMinimum` СЫРОГО хронометража
+    /// (та же единица, что у самого правила: разброс меряется длительностями клипов); иначе
+    /// разброс остаётся и печатается числом. Финал акта 4 (последний элемент) не снимается
+    /// никогда: на нём держится правило 6. Снятие пересчитывает `total`, поэтому порядок вызова
+    /// (после хронологизации, до возврата) обязателен.
+    static func dropScatteredScenes(_ scenes: [SceneCandidate], budget: Double, actType: LongformActType)
+        -> (kept: [SceneCandidate], dropped: Int, notices: [String]) {
+        guard scenes.count > 1 else { return (scenes, 0, []) }
+        let rawMinimum = budget * budgetFillMinimum
+        let finale: SceneCandidate? = actType == .catharsis ? scenes.last : nil
+        let body = actType == .catharsis ? Array(scenes.dropLast()) : scenes
+        var kept: [SceneCandidate] = []
+        var notices: [String] = []
+        var total = scenes.reduce(0.0) { $0 + $1.duration }
+        var dropped = 0
+        for candidate in body {
+            if let previous = kept.last {
+                let gap = candidate.range.start - previous.range.end
+                if gap > maxInterSceneGapSeconds {
+                    if total - candidate.duration >= rawMinimum {
+                        total -= candidate.duration
+                        dropped += 1
+                        notices.append(scatterDropNotice(gap: gap, scene: candidate,
+                                                         totalAfter: total, budget: budget))
+                        continue
+                    }
+                    notices.append(scatterKeepNotice(gap: gap, scene: candidate, rawMinimum: rawMinimum))
+                }
+            }
+            kept.append(candidate)
+        }
+        if let finale { kept.append(finale) }
+        return (kept, dropped, notices)
+    }
+
+    static func scatterDropNotice(gap: Double, scene: SceneCandidate, totalAfter: Double, budget: Double) -> String {
+        "validate: разрыв \(Int(gap))с > предела \(Int(maxInterSceneGapSeconds))с — кандидат [\(scene.id)] "
+            + "\(Int(scene.range.start))–\(Int(scene.range.end))с снят, сырой хронометраж акта "
+            + "\(Int(totalAfter))с при бюджете \(Int(budget))с"
+    }
+
+    static func scatterKeepNotice(gap: Double, scene: SceneCandidate, rawMinimum: Double) -> String {
+        "validate: разрыв \(Int(gap))с > предела \(Int(maxInterSceneGapSeconds))с — кандидат [\(scene.id)] "
+            + "\(Int(scene.range.start))–\(Int(scene.range.end))с оставлен: его снятие уронит сырой "
+            + "хронометраж акта ниже \(Int(rawMinimum))с (пол \(Int((budgetFillMinimum * 100).rounded()))% бюджета)"
+    }
+
+    /// Правило 11: лексема темы обязана встречаться ХОТЯ БЫ РАЗ минимум в `themeVoicedFloor`
+    /// доли ОЗВУЧЕННЫХ секунд акта (озвученные секунды клипа = длительность × доля речи, то есть
+    /// молчание не «покупает» тематический кредит). Мера — доля СЕКУНД с хотя бы одним
+    /// вхождением, а не доля всех слов акта (почему — см. `containsThemeLexeme`).
+    /// Ниже пола снимается ОДИН клип БЕЗ лексем темы (кратчайший, при равенстве — по id; финал
+    /// акта 4 защищён), когда это не роняет СЫРОЙ хронометраж акта под
+    /// `budgetFillMinimum` бюджета; иначе — одна notice без снятия.
+    static func dropOffThemeScenes(_ scenes: [SceneCandidate], texts: [Int: String], keywords: [String],
+                                   budget: Double, actType: LongformActType)
+        -> (kept: [SceneCandidate], dropped: Int, notices: [String]) {
+        guard scenes.count > 1, !keywords.isEmpty else { return (scenes, 0, []) }
+        let rawMinimum = budget * budgetFillMinimum
+        var voicedTotal = 0.0
+        var themedVoiced = 0.0
+        var presence: [Int: Bool] = [:]
+        for scene in scenes {
+            let text = texts[scene.id] ?? scene.preview
+            let themed = containsThemeLexeme(text: text, keywords: keywords)
+            presence[scene.id] = themed
+            let voiced = scene.duration * scene.speechCoverage
+            guard voiced > 0 else { continue }
+            voicedTotal += voiced
+            if themed { themedVoiced += voiced }
+        }
+        // Акту без единой озвученной секунды мерить тему нечем: это зона гейта меню (0.35),
+        // а не правила 11 — второй лог про то же молчание не печатается.
+        guard voicedTotal > 0 else { return (scenes, 0, []) }
+        let coverage = themedVoiced / voicedTotal
+        guard coverage < themeVoicedFloor else { return (scenes, 0, []) }
+        let body = actType == .catharsis ? Array(scenes.dropLast()) : scenes
+        // Жертва: сначала клипы вообще без темы. Внутри этой группы доля слов темы у всех
+        // ноль (текст без единой лексемы не может дать ненулевую долю), поэтому прежний
+        // тай-брейк по доле слов был мёртвой веткой; живёт краткость — снимается самый
+        // короткий безтемный клип: он дешевле всего по сырому хронометражу акта.
+        // `body` заведомо непуст: выше стоит `guard scenes.count > 1`, а для акта 4 из него
+        // убирается только финал — поэтому `nil` здесь структурно невозможен, а `else` —
+        // страховка компилятора, а не живая ветка деградации.
+        guard let victim = body.min(by: { lhs, rhs in
+            let leftThemed = presence[lhs.id] ?? false
+            let rightThemed = presence[rhs.id] ?? false
+            if leftThemed != rightThemed { return !leftThemed }
+            if lhs.duration != rhs.duration { return lhs.duration < rhs.duration }
+            return lhs.id < rhs.id
+        }) else { return (scenes, 0, []) }
+        let total = scenes.reduce(0.0) { $0 + $1.duration }
+        guard total - victim.duration >= rawMinimum else {
+            return (scenes, 0, [themeFloorNotice(coverage: coverage, victim: victim, rawMinimum: rawMinimum)])
+        }
+        // Жертва берётся из тела акта, поэтому финал акта 4 остаётся на месте и последним.
+        let kept = scenes.filter { $0.id != victim.id }
+        return (kept, 1, [themeDropNotice(coverage: coverage, victim: victim,
+                                         totalAfter: total - victim.duration, budget: budget)])
+    }
+
+    /// Встречается ли лексема темы в тексте ХОТЯ БЫ РАЗ — единственная мера правила 11.
+    /// Стем бьёт по вхождению: «правд» ловит и «правда», и «правоту» — той же нормализацией
+    /// слов, что и тэглайны. Доля слов темы (`themeWordFraction`) из меры убрана: на живом
+    /// фильме она даже в плотных диалогах не поднималась выше 5–20%, и порог «≥ 60% всех слов»
+    /// не вычислялся ни для одного акта — правило не исполнялось вообще.
+    static func containsThemeLexeme(text: String, keywords: [String]) -> Bool {
+        let tokens = text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        return tokens.contains { token in
+            keywords.contains { keyword in !keyword.isEmpty && token.contains(keyword) }
+        }
+    }
+
+    static func themeDropNotice(coverage: Double, victim: SceneCandidate,
+                                totalAfter: Double, budget: Double) -> String {
+        "validate: лексема темы звучит хотя бы раз в \(Int((coverage * 100).rounded()))% озвученных секунд акта "
+            + "(порог \(Int((themeVoicedFloor * 100).rounded()))%) — снят клип без лексем темы "
+            + "[\(victim.id)] \(Int(victim.range.start))–\(Int(victim.range.end))с "
+            + "(\(Int(victim.duration * victim.speechCoverage))с озвучки), "
+            + "сырой хронометраж акта после снятия \(Int(totalAfter))с при бюджете \(Int(budget))с"
+    }
+
+    static func themeFloorNotice(coverage: Double, victim: SceneCandidate, rawMinimum: Double) -> String {
+        "validate: лексема темы звучит хотя бы раз в \(Int((coverage * 100).rounded()))% озвученных секунд акта "
+            + "(порог \(Int((themeVoicedFloor * 100).rounded()))%) — кандидат [\(victim.id)] без лексем темы "
+            + "оставлен: его снятие уронит сырой хронометраж акта ниже \(Int(rawMinimum))с "
+            + "(пол \(Int((budgetFillMinimum * 100).rounded()))% бюджета)"
     }
 
     // MARK: - Тэглайн акта (статик, D9)
@@ -456,9 +676,11 @@ struct EssayActCompositionService: Sendable {
     /// Тэглайн акта — третья строка карточки; он обязан описывать СЦЕНЫ акта. Копия слогана
     /// темы (целиком, по кускам или переставленными словами) и дубль подзаголовка другого
     /// акта отвергаются с логом: nil ⇒ карточка честная без третьей строки.
+    /// Обрезка только по границе слова (`EssayTextGroundingService.capToWordBoundary`):
+    /// `prefix(60)` рвал «свобо» и читался как выдумка модели (H6).
     static func sanitizeTagline(_ tagline: String?, conceptTagline: String?, taken: Set<String>) -> String? {
         guard let raw = tagline?.trimmed, !raw.isEmpty else { return nil }
-        let capped = String(raw.prefix(taglineMaximumCharacters))
+        let capped = EssayTextGroundingService.capToWordBoundary(raw, limit: taglineMaximumCharacters).text
         let words = Set(taglineWords(capped))
         guard !words.isEmpty else { return nil }
 
@@ -513,7 +735,7 @@ struct EssayActCompositionService: Sendable {
 
     /// Фенсы; объект `{"reasoning":…,"scenes":[…],"cultMoments":[…],"tagline":…}` или
     /// вложенный `{"selection":{…}}`; id — Int/Double/строка; пустые/отсутствующие
-    /// scenes → nil; tagline обрезается до 60 символов (лимит промпта).
+    /// scenes → nil; tagline обрезается до 60 символов (лимит промпта) по границе слова.
     static func parseSelection(from jsonText: String) -> ActCompositionSelection? {
         var clean = jsonText.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.hasPrefix("```") {
@@ -534,7 +756,9 @@ struct EssayActCompositionService: Sendable {
         guard !scenes.isEmpty else { return nil }
         let cultMoments = (raw.selection?.cultMoments ?? raw.cultMoments ?? []).compactMap(\.?.value)
         let rawTagline = raw.selection?.tagline ?? raw.tagline
-        let tagline = rawTagline.map { $0.trimmed }.flatMap { $0.isEmpty ? nil : String($0.prefix(60)) }
+        let tagline = rawTagline.map { $0.trimmed }.flatMap { text -> String? in
+            text.isEmpty ? nil : EssayTextGroundingService.capToWordBoundary(text, limit: taglineMaximumCharacters).text
+        }
         return ActCompositionSelection(
             orderedSceneIDs: Array(scenes),
             cultMomentIDs: Array(cultMoments),
@@ -571,11 +795,23 @@ struct EssayActCompositionService: Sendable {
             + (actType == .catharsis
                 ? " Последним id поставь сцену-финал: она замыкает эссе и обязана завершать мысль."
                 : "")
+        // Речь и разброс печатаются числами из механики (меню уже показывает «речь NN%»
+        // каждой сцены), а не уговором: модель обязана видеть ту же метрику, по которой
+        // её выбор потом проверяет validate.
+        let speechFloorPercent = Int((LongformNarrativeDirector.minClipSpeechCoverage * 100).rounded())
+        let gapLimitSeconds = Int(maxInterSceneGapSeconds)
+        // Озвученный пол промпта обязан называть СЕКУНДЫ: модель видит длительности клипов, а не
+        // их речь, и без чисел не понимает, насколько «речь NN%» каждой сцены кормит бюджет.
+        let voicedMinimumInt = Int((budget * voicedFillMinimum).rounded())
+        let voicedPercentMinimum = Int((voicedFillMinimum * 100).rounded())
 
         var lines: [String] = [
             "Ты — монтажёр-режиссёр видео-эссе. Собери АКТ \(romanNumeral(for: actType)) «\(actTitle)» "
                 + "эссе «\(concept.word)» по фильму «\(movieTitle)».",
-            "ТЕМА: слоган «\(concept.tagline)» / философский тезис: \(concept.philosophicalPremise)"
+            // «ГЛАВНАЯ МЫСЛЬ» дублировала philosophicalPremise из строки «ТЕМА:» дословно и жрала
+            // бюджет промпта (6.5k) — требование иллюстрировать тезис теперь живёт одним блоком.
+            "ТЕМА: слоган «\(concept.tagline)» / философский тезис: \(concept.philosophicalPremise). "
+                + "Каждая сцена обязана его иллюстрировать; эффектная, но не относящаяся к тезису сцена не берётся."
         ]
         if !actBeat.trimmed.isEmpty {
             lines.append("ЗАДАЧА АКТА (dramaticBeat): \(actBeat)")
@@ -584,8 +820,16 @@ struct EssayActCompositionService: Sendable {
             "ТЭГЛАЙН АКТА: tagline ≤ 60 символов, обязан описывать СЦЕНЫ этого акта; "
                 + "ЗАПРЕЩЕНО повторять слоган темы «\(concept.tagline)» целиком, по кускам или "
                 + "переставленными словами; ЗАПРЕЩЕНО повторять подзаголовок другого акта.",
-            "БЮДЖЕТ АКТА: ≈\(budgetInt)с; выбранные сцены в сумме ДОЛЖНЫ дать "
-                + "\(percentMinimum)–\(percentMaximum)% бюджета (\(minimumInt)–\(maximumInt)с).",
+            "БЮДЖЕТ АКТА: ≈\(budgetInt)с. МЕРЫ ДВЕ И ОНИ НЕ ЗАМЕНЯЮТ ДРУГ ДРУГА:",
+            "— СЫРОЙ ХРОНОМЕТРАЖ (сумма длительностей выбранных клипов) обязан дать "
+                + "\(percentMinimum)–\(percentMaximum)% бюджета (\(minimumInt)–\(maximumInt)с); "
+                + "свыше потолка лишние сцены снимаются механически.",
+            "— ОЗВУЧЕННЫЕ СЕКУНДЫ (длительность клипа × доля речи в нём, «речь NN%» в меню) обязаны "
+                + "дать не меньше \(voicedPercentMinimum)% бюджета (\(voicedMinimumInt)с): молчание "
+                + "бюджет не заполняет, поэтому длинный безмолвный шот дешевле заменить диалогом.",
+            "РЕЧЬ И РАЗБРОС: сцены с речью < \(speechFloorPercent)% не брать (доля речи каждой "
+                + "сцены указана в меню); предпочитай хронологически соседние сцены (разрыв "
+                + "≤ \(gapLimitSeconds) с) — акт, собранный из разрозненных кусков фильма, не montage-сцена.",
             menuText,
             "",
             "КОНТЕКСТ ОКНА АКТА (срез диалогов, только для понимания, не для выбора):",
