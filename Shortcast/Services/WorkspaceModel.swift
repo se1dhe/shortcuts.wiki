@@ -1112,6 +1112,15 @@ final class WorkspaceModel {
                     }
                 }
 
+                // Все LLM-стадии эссе читают один контейнер: готовить его нужно ДО первой из них.
+                // Иначе культ-стадия деградирует к [] не из-за модели, а потому, что модель ещё
+                // не загружена (prepareDirectorIfNeeded стоял ниже — за proposeMoments).
+                var directorContainer: ModelContainer?
+                if let modelManager {
+                    await modelManager.prepareDirectorIfNeeded()
+                    directorContainer = modelManager.momentFinder.modelContainer
+                }
+
                 // Культовые моменты фильма строго под УТВЕРЖДЁННУЮ тему: предложение LLM +
                 // подтверждение нечётким поиском по транскрипту (score < 40 отбрасываются).
                 // Сервисы деградируют к [] при любом сбое → тогда берём сохранённые моменты.
@@ -1122,7 +1131,7 @@ final class WorkspaceModel {
                     concept: concept,
                     transcriptSample: transcriptSample,
                     dossier: self.currentProject?.filmDossier,
-                    llm: modelManager?.momentFinder.modelContainer
+                    llm: directorContainer
                 )
                 // Реальная длительность видео (job → проект) — якорь для безмолвных
                 // культ-моментов; НЕ конец транскрипта: за речью идут титры фильма.
@@ -1149,12 +1158,10 @@ final class WorkspaceModel {
                 // composedArc = nil → прежний эвристический монтаж координатора.
                 var composedArc: LongformNarrativeArc?
                 var compositionReport: EssayCompositionReport?
-                var directorContainer: ModelContainer?
                 let aiDirectorEnabled = UserDefaults.standard.object(forKey: "shortcast.longform.aiEssayDirector") as? Bool ?? true
-                if let modelManager, aiDirectorEnabled {
-                    await modelManager.prepareDirectorIfNeeded()
-                    if let container = modelManager.momentFinder.modelContainer {
-                        directorContainer = container
+                if aiDirectorEnabled {
+                    // Контейнер подготовлен выше, до культ-стадии — здесь только читаем его
+                    if let container = directorContainer {
                         var beats: [FilmBeat]? = (self.currentProject?.filmBeatMap?.conceptWord == concept.word)
                             ? self.currentProject?.filmBeatMap?.beats
                             : nil

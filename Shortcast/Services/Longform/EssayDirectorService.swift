@@ -95,6 +95,14 @@ struct EssayDirectorService: Sendable {
             let window = windows[actIndex]
             let budget = budgets[actIndex]
             let minStart = max(window.lowerBound, lastActEnd + 1.0)
+            // F2: одно измерение голода хвоста на весь акт — его же читают ветка D6 и доборка D1.
+            // Замер 2026-10-18: акт III закончился на 8366с при окне акта IV 7287–9837с →
+            // хвост 0.027 покрытия → 0 кандидатов меню → эвристика 68% и пустой запас для ревью.
+            let tailStarved = Self.isWindowStarved(segments: segments, window: window,
+                                                   minStart: minStart)
+            let menuStart = Self.menuMinStart(window: window, minStart: minStart,
+                                              tailStarved: tailStarved)
+            let menuRelaxed = menuStart < minStart
 
             // Культ-моменты окна (не терминальные якоря): их индексы = K-иды меню и валидатора
             let actCultMoments = cultMoments.filter { moment in
@@ -108,13 +116,16 @@ struct EssayDirectorService: Sendable {
             let menu = director.candidateSceneMenu(
                 from: segments,
                 in: window,
-                minStartTime: minStart,
+                minStartTime: menuStart,
                 usedRanges: usedRanges,
                 sceneTargetDuration: sceneTarget,
                 concept: concept,
                 actType: actType,
                 cultMoments: actCultMoments,
                 maxCandidates: EssayActCompositionService.maxMenuCandidates)
+            // Экспандер сознательно не знает про minStart: его пол — нижняя граница окна, а от
+            // дублей его защищает usedRanges (буфер 25с), поэтому ослабление F2 к нему
+            // применяется само собой и плотные окна не сужаются.
             let expansions = expander.cultSceneCandidates(
                 for: actCultMoments,
                 in: window,
@@ -127,9 +138,11 @@ struct EssayDirectorService: Sendable {
             // D6: пустое меню на разреженном окне = LLM-вызов впустую (модели нечего выбирать).
             // Одно перестроение на окне, расширенном назад; minStart обычного LLM-меню
             // остаётся хронологичным (:95), здесь назад тянет именно reconstruct.
+            // F2: если старт уже ослаблен до границы окна, окно исследовано целиком
+            // (widenedStarvedWindow при lastActEnd внутри окна отодвигает пол максимум на 1с),
+            // поэтому повторный проход запрещён — он вторым notice печатал бы ту же деградацию.
             var menuWindow = window
-            if mergedMenu.isEmpty,
-               Self.isWindowStarved(segments: segments, window: window, minStart: minStart) {
+            if mergedMenu.isEmpty, !menuRelaxed, tailStarved {
                 let widened = Self.widenedStarvedWindow(window: window, lastActEnd: lastActEnd)
                 if widened != window {
                     let retryMenu = director.candidateSceneMenu(
@@ -160,6 +173,13 @@ struct EssayDirectorService: Sendable {
                 } else {
                     Self.logger.notice("\(Self.emptyMenuNotice(actType: actType, window: window, widened: nil, candidates: 0), privacy: .public)")
                 }
+            }
+            if menuRelaxed {
+                // Единственный notice на эту деградацию: ветки D6 ниже при menuRelaxed не
+                // выполняются, а без этой строки голодное окно снова молчало бы
+                let notice = Self.relaxedMenuNotice(actType: actType, window: window, minStart: minStart,
+                                                    menuStart: menuStart, candidates: mergedMenu.count)
+                Self.logger.notice("\(notice, privacy: .public)")
             }
             actMenusByIndex.append(mergedMenu)
 
@@ -213,15 +233,13 @@ struct EssayDirectorService: Sendable {
                 // акту нечем закрывать бюджет — 12% заполнения в прогоне «Идентичность»).
                 let llmTotal = actSegments.reduce(0.0) { $0 + $1.duration }
                 if llmTotal < budget * EssayActCompositionService.budgetFillMinimum {
-                    let starved = Self.isWindowStarved(segments: segments, window: window,
-                                                        minStart: minStart)
-                    let topUpWindow = starved
+                    let topUpWindow = tailStarved
                         ? Self.widenedStarvedWindow(window: window, lastActEnd: lastActEnd)
                         : window
                     let topUp = director.heuristicActSegments(
                         from: segments,
                         in: topUpWindow,
-                        minStartTime: starved ? topUpWindow.lowerBound : minStart,
+                        minStartTime: tailStarved ? topUpWindow.lowerBound : minStart,
                         usedRanges: usedRanges + actSegments,
                         targetDuration: max(0.0, budget - llmTotal),
                         concept: concept,
@@ -229,7 +247,7 @@ struct EssayDirectorService: Sendable {
                         chainCeiling: chainCeiling,
                         cultMoments: actCultMoments)
                     let topped = Self.applyTopUp(
-                        into: actSegments, additions: topUp, actType: actType, starved: starved,
+                        into: actSegments, additions: topUp, actType: actType, starved: tailStarved,
                         deficitPercent: 100 - Int((llmTotal / budget * 100).rounded()),
                         widenedLowerBound: topUpWindow.lowerBound)
                     actSegments = topped.segments
@@ -373,6 +391,20 @@ struct EssayDirectorService: Sendable {
         return covered / (upper - lower) < Self.starvedSpeechCoverage
     }
 
+    /// F2: старт поиска кандидатов меню акта. Обычно это хронологичный minStart; если же
+    /// часть окна акта после minStart голодает (реплики покрывают меньше
+    /// starvedSpeechCoverage — `tailStarved` считается один раз на акт и оттуда же кормятся
+    /// ветка D6 и доборка D1), меню строится от нижней границы окна: окна актов перекрываются
+    /// на ±10% фильма, и предыдущий акт, взявший материал из перекрытия, не обязан лишать
+    /// следующий акта кандидатов вовсе — дубли отсекает usedRanges с буфером 25с внутри
+    /// скорера. Плотные окна (и случаи, когда minStart уже не ниже границы окна) остаются
+    /// строго хронологичными.
+    static func menuMinStart(window: ClosedRange<Double>, minStart: Double,
+                             tailStarved: Bool) -> Double {
+        guard minStart > window.lowerBound, tailStarved else { return minStart }
+        return window.lowerBound
+    }
+
     /// D1: добор/перестроение меню разрешено тянуть назад, но не раньше конца предыдущего
     /// акта (иначе акт начнётся материалом, уже показанным выше по хронометражу) и никогда
     /// не сужает окно снизу.
@@ -383,9 +415,11 @@ struct EssayDirectorService: Sendable {
         return lower...window.upperBound
     }
 
-    /// D1: доборка недобранного акта. Порядок склейки задаёт валидатор (правило 6 держит
-    /// финал последним), поэтому новые сегменты сортируются хронологически только между
-    /// собой и встают ПЕРЕД финалом акта. Строка деградации возвращается всегда, в том
+    /// D1: доборка недобранного акта. Акт 4 сохраняет опору «финал замыкает акт» (правило 6):
+    /// предфинальный ряд вместе с доборкой сортируется хронологически, финал остаётся последним.
+    /// Акты I–III после правила 8 валидатора монтируются хронологически, поэтому доборка
+    /// вставляется в общий хронологический ряд, а не перед «последним» сегментом — этим после
+    /// сортировки оказывается самая поздняя сцена акта. Строка деградации возвращается всегда, в том
     /// числе при нуле добавленных сегментов — замеренный голодный акт IV молчал именно там.
     static func applyTopUp(into segments: [TimeSegment], additions: [TimeSegment],
                            actType: LongformActType, starved: Bool, deficitPercent: Int,
@@ -399,10 +433,17 @@ struct EssayDirectorService: Sendable {
         let merged: [TimeSegment]
         if accepted.isEmpty {
             merged = segments
-        } else if let finale = segments.last {
-            merged = Array(segments.dropLast()) + accepted + [finale]
+        } else if actType == .catharsis {
+            // финал правила 6 замыкает акт, а предфинальный ряд (вместе с доборкой) идёт по
+            // хронометражу: доборка ищется в окне, расширенном назад, и вставка «кучей перед
+            // финалом» возвращала бы ровно тот back-jump, который правило 8 убирает
+            if let finale = segments.last {
+                merged = (Array(segments.dropLast()) + accepted).sorted(by: Self.isEarlier) + [finale]
+            } else {
+                merged = accepted
+            }
         } else {
-            merged = accepted
+            merged = (segments + accepted).sorted(by: Self.isEarlier)
         }
         let head = "composeArc \(actType.rawValue)"
         let notice = starved
@@ -426,6 +467,20 @@ struct EssayDirectorService: Sendable {
             return "\(head) — назад расширить некуда, кандидатов \(candidates)"
         }
         return "\(head) — перестроено на расширенном назад \(Int(widened.lowerBound))–\(Int(widened.upperBound))с, кандидатов тоже \(candidates)"
+    }
+
+    /// F2: деградация «меню голодает за предыдущим актом» обязана быть видна с числами: границы
+    /// окна, хронологичный minStart, ослабленный старт и итоговое число кандидатов (0 — тоже
+    /// легальный ответ, он отличается от «меню собран, но LLM молчит»). «Перестроено» — потому
+    /// что меню при нуле кандидатов не собрано вовсе, а переворот хвоста в обратную сторону
+    /// интервала печатал бы бессмыслицу.
+    static func relaxedMenuNotice(actType: LongformActType, window: ClosedRange<Double>,
+                                  minStart: Double, menuStart: Double,
+                                  candidates: Int) -> String {
+        let hunger = minStart <= window.upperBound
+            ? "хвост окна \(Int(minStart))–\(Int(window.upperBound))с голодает"
+            : "после хронологичного старта \(Int(minStart))с окна не остаётся (конец \(Int(window.upperBound))с)"
+        return "composeArc \(actType.rawValue): \(hunger) — меню перестроено на границу окна \(Int(window.lowerBound))–\(Int(window.upperBound))с, старт поиска \(Int(minStart))→\(Int(menuStart))с, кандидатов \(candidates)"
     }
 
     /// D17: механический якорь финала — последние кадры плёнки, которые скорер по диалогам

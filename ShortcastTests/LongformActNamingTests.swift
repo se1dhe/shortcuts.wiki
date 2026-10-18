@@ -611,7 +611,8 @@ struct LongformActNamingTests {
         let groundedGate = EssayTextGroundingService.beatMaterialOverlap(
             beat: "Соперник появляется в любой игре.", material: materials[0])
         #expect(groundedGate.shared >= EssayTextGroundingService.beatMinSharedWords)
-        #expect(groundedGate.beatWords == 4)
+        // значимых слов три, а не четыре: «любой» — служебное слово и подтверждением не считается
+        #expect(groundedGate.beatWords == 3)
         #expect(EssayTextGroundingService.isGroundedBeat(groundedGate))
         // акт без реплик: материала для проверки нет → любое утверждение о событиях = выдумка
         let wordlessGate = EssayTextGroundingService.beatMaterialOverlap(
@@ -647,11 +648,12 @@ struct LongformActNamingTests {
         #expect(!EssayTextGroundingService.isGroundedBeat(
             EssayTextGroundingService.beatMaterialOverlap(beat: "Это.", material: material)))
 
-        // бит, собранный из реплик монтажа, проходит: 3 из 4 значимых слов прозвучали в материале
+        // бит, собранный из реплик монтажа, проходит: все три значимых слова прозвучали
+        // в материале («которой» — служебная словоформа, она в счёт не идёт)
         let grounded = EssayTextGroundingService.beatMaterialOverlap(
             beat: "Роковая ошибка, после которой всё кончено.", material: material)
         #expect(grounded.shared == 3)
-        #expect(grounded.beatWords == 4)
+        #expect(grounded.beatWords == 3)
         #expect(EssayTextGroundingService.isGroundedBeat(grounded))
 
         // notice гейта содержит числа и название стадии — один формат для обеих стадий
@@ -788,5 +790,202 @@ struct LongformActNamingTests {
         #expect(rebuilt.textsGrounded == false)
         #expect(rebuilt.introQuote == nil)
         #expect(rebuilt.wordlessSpans.isEmpty)
+    }
+
+    // MARK: - Раунд 2 (F3: стемминг гейта битов, F4: причина браковки и качество интро-строки)
+
+    @Test("гейт бита: та же лексема в другом падеже подтверждает бит, выдумка — по-прежнему нет")
+    func testBeatGateAcceptsInflectedMaterialMatch() {
+        let material = "АКТ I (Хук и Тезис):\nВ архиве воспоминания подделаны, а личность собирают из идентичных отчётов."
+
+        // пересказ модели своими словами и в других формах: «подделаны»→«поддельное»,
+        // «воспоминания»→«воспоминание», «идентичных»→«идентичность»
+        let inflected = EssayTextGroundingService.beatMaterialOverlap(
+            beat: "Поддельное воспоминание выдаёт чужую идентичность.", material: material)
+        #expect(inflected.shared == 3)
+        #expect(inflected.beatWords == 5)
+        #expect(inflected.materialWords == 7)
+        #expect(EssayTextGroundingService.isGroundedBeat(inflected))
+
+        // выдуманный сюжет (другие лексемы) бракуется ровно как раньше
+        let invented = EssayTextGroundingService.beatMaterialOverlap(
+            beat: "Гонка на скорость спасает тонущий корабль.", material: material)
+        #expect(invented.shared == 0)
+        #expect(invented.beatWords == 5)
+        #expect(!EssayTextGroundingService.isGroundedBeat(invented))
+
+        // допуск окончаний не открывает дверь трёхбуквенным огрызкам: «мир» ⊄ «вымирает»
+        let noise = EssayTextGroundingService.beatMaterialOverlap(
+            beat: "Мир рушится.", material: "АКТ I (Хук и Тезис):\nОна вымирает тихо.")
+        #expect(noise.shared == 0)
+        #expect(!EssayTextGroundingService.isGroundedBeat(noise))
+
+        // notice гейта продолжает описывать то, что реально сравнивалось
+        let notice = EssayTextGroundingService.beatRejectionNotice(
+            index: 0, beat: "Гонка на скорость спасает тонущий корабль.", gate: invented,
+            stage: "по готовому монтажу")
+        #expect(notice.contains("общих слов с материалом: 0 из 5"))
+        #expect(notice.contains("при пороге 2"))
+        #expect(notice.contains("слов в материале: 7"))
+        #expect(notice.contains("с учётом окончаний"))
+    }
+
+    @Test("sanitizeActTexts: бит модели в другой словоформе доживает до экрана")
+    func testSanitizeActTextsKeepsInflectedLLMBeat() {
+        let materials = [
+            "АКТ I (Хук и Тезис):\nВ архиве воспоминания подделаны, а личность собирают из идентичных отчётов.",
+            "АКТ II (Падение и Испытание):\nЯ потерял все деньги и контроль над сценарием.",
+            "АКТ III (Борьба и Упорство):\nДержимся до последнего рассвета.",
+            "АКТ IV (Катарсис и Прорыв):\nСвет возвращается, зал замолкает."
+        ]
+        let honest = ["Честный бит монтажа один.", "Честный бит монтажа два.",
+                      "Честный бит монтажа три.", "Честный бит монтажа четыре."]
+        let descriptors = [
+            // ни одного дословного совпадения с материалом — только словоформы
+            LongformActDescriptor(type: .hook, title: "Архив",
+                                  beat: "Поддельное воспоминание выдаёт чужую идентичность."),
+            LongformActDescriptor(type: .downfall, title: "Ставка", beat: "Герой продаёт душу за время."),
+            LongformActDescriptor(type: .struggle, title: "Рассвет", beat: "Держимся до последнего рассвета."),
+            LongformActDescriptor(type: .catharsis, title: "Тихий зал", beat: "Свет возвращается в зал.")
+        ]
+        let texts = EssayTextGroundingService.sanitizeActTexts(
+            descriptors: descriptors, taglines: [nil, nil, nil, nil], concept: makeConcept(),
+            existingBeats: ["", "", "", ""], actMaterials: materials, honestBeats: honest)
+
+        #expect(texts[0].beat == "Поддельное воспоминание выдаёт чужую идентичность.")
+        #expect(texts[2].beat == "Держимся до последнего рассвета.")
+        #expect(texts[3].beat == "Свет возвращается в зал.")
+        // выдумка по-прежнему уступает честному биту монтажа
+        #expect(texts[1].beat == "Честный бит монтажа два.")
+    }
+
+    @Test("fallbackIntroQuote: содержательная реплика бьёт трёхсловесную выбросышку, начавшуюся раньше")
+    func testFallbackIntroQuotePrefersSubstantiveLineOverThrowaway() {
+        let transcript = Transcript(
+            segments: [
+                TranscriptSegment(start: 10.0, end: 12.0, text: "Ну всё, готово.", words: []),
+                TranscriptSegment(start: 13.0, end: 19.0, text: "Мы прощаем то, что помним годами.", words: []),
+                TranscriptSegment(start: 21.0, end: 25.0, text: "Случайных встреч не бывает.", words: [])
+            ],
+            language: "ru"
+        )
+        let concept = makeConcept()
+        // обе первые реплики не содержат ни одной лексемы темы → счёт 0:0, и раньше
+        // исход решала хронология: на экран шло «Ну всё, готово.»
+        let throwawayFirst = EssayTextGroundingService.fallbackIntroQuote(
+            actSegments: [TimeSegment(start: 10.0, end: 20.0)], transcript: transcript, concept: concept)
+        #expect(throwawayFirst?.text == "Мы прощаем то, что помним годами.")
+        #expect(throwawayFirst?.range == (13.0 ... 19.0))
+        // деградация остаётся дословной строкой транскрипта, а не прозой
+        #expect(transcript.segments.contains { $0.text == throwawayFirst?.text })
+
+        // лексемы темы первичны и не размыты: с ними берётся даже более поздняя реплика
+        let thematic = EssayTextGroundingService.fallbackIntroQuote(
+            actSegments: [TimeSegment(start: 10.0, end: 26.0)], transcript: transcript, concept: concept)
+        #expect(thematic?.text == "Случайных встреч не бывает.")
+    }
+
+    @Test("интро-кандидат: одна notice с числовой причиной отказа, подтверждённый кандидат молчит")
+    func testIntroRejectionNoticeNamesReasonWithNumbers() throws {
+        let transcript = makeTranscript()
+        let essay = [TimeSegment(start: 80.0, end: 95.0)]
+
+        // 1. Подтверждён — причины нет, значит и строки в логе нет
+        let good = "в любой игре всегда есть соперник"
+        #expect(EssayTextGroundingService.introRejection(good, transcript: transcript,
+                                                        essaySegments: essay) == nil)
+        #expect(EssayTextGroundingService.verifiedIntroQuote(good, transcript: transcript,
+                                                             essaySegments: essay) != nil)
+
+        // 2. Сверх каппы слов
+        let long = "за последние семь лет я твердо усвоил одну вещь в любой игре всегда есть соперник и это правда"
+        #expect(EssayTextGroundingService.introRejection(long, transcript: transcript,
+                                                         essaySegments: essay) == .tooLong(words: 18))
+        let longNotice = EssayTextGroundingService.introRejectionNotice(candidate: long,
+                                                                        rejection: .tooLong(words: 18))
+        #expect(longNotice.contains("интро-кандидат LLM отвергнут"))
+        #expect(longNotice.contains("\(long.count) симв."))
+        #expect(longNotice.contains("слов 18"))
+        #expect(longNotice.contains("сверх каппы \(EssayTextGroundingService.maxIntroQuoteWords)"))
+
+        // 3. Дословная реплика фильма, но из сцены, которая в эссе не монтировалась
+        let outside = "Теперь я свободен от иллюзии"
+        let outsideRejection = try #require(EssayTextGroundingService.introRejection(
+            outside, transcript: transcript, essaySegments: essay))
+        let outsideNotice = EssayTextGroundingService.introRejectionNotice(
+            candidate: outside, rejection: outsideRejection)
+        #expect(outsideNotice.contains("оценка поиска 106"))
+        #expect(outsideNotice.contains("не пересекает монтаж из 1 сегм."))
+        #expect(outsideNotice.contains("слов 5"))
+
+        // 4. Нечёткий поиск не нашёл ничего: пустой транскрипт
+        let nothing = EssayTextGroundingService.introRejection(
+            good, transcript: Transcript(segments: [], language: "ru"), essaySegments: essay)
+        #expect(nothing == .notLocated(words: 6))
+        #expect(EssayTextGroundingService.introRejectionNotice(candidate: good, rejection: .notLocated(words: 6))
+            .contains("не нашёл"))
+
+        // 5. Нашёл, но ниже порога подтверждения
+        let invented = "Вечеринка закончилась поздно"
+        let weak = try #require(EssayTextGroundingService.introRejection(
+            invented, transcript: transcript, essaySegments: essay))
+        let weakNotice = EssayTextGroundingService.introRejectionNotice(candidate: invented, rejection: weak)
+        #expect(weakNotice.contains("ниже порога"))
+        #expect(weakNotice.contains("\(invented.count) симв."))
+        #expect(EssayTextGroundingService.verifiedIntroQuote(invented, transcript: transcript,
+                                                             essaySegments: essay) == nil)
+    }
+
+    // MARK: - Раунд 3 (служебные словоформы исключаются стемом, а не дословной формой)
+
+    @Test("гейт бита: три служебные словоформы не заземляют бит, две лексемы в другой форме — заземляют")
+    func testBeatGateExcludesServiceWordParadigmsByStem() {
+        // материал содержит РОВНО те же словоформы: пока служебные слова отсекались дословно,
+        // такой бит давал 3 совпадения из 3 значимых слов и проходил как «подтверждённый
+        // монтажом», оставаясь чистой выдумкой
+        let serviceMaterial = "АКТ I (Хук и Тезис):\nКоторый других самых не назвал."
+        let serviceGate = EssayTextGroundingService.beatMaterialOverlap(
+            beat: "Который других самых.", material: serviceMaterial)
+        #expect(serviceGate.beatWords == 0)
+        #expect(serviceGate.shared == 0)
+        #expect(!EssayTextGroundingService.isGroundedBeat(serviceGate))
+
+        // тот же разбор на другом кластере парадигм («любого», «каждого», «даже»)
+        let otherMaterial = "АКТ II (Падение и Испытание):\nЛюбого каждого даже не спросили."
+        let otherGate = EssayTextGroundingService.beatMaterialOverlap(
+            beat: "Любого каждого даже.", material: otherMaterial)
+        #expect(otherGate.beatWords == 0)
+        #expect(otherGate.shared == 0)
+        #expect(!EssayTextGroundingService.isGroundedBeat(otherGate))
+
+        // обратная сторона: стембовое исключение съедает только служебное. Бит из трёх
+        // реальных лексем, две из которых стоят в ДРУГОЙ словоформе («надежду»→«надежда»,
+        // «встречал»→«встречала»), по-прежнему заземлён, а «которая» в счёт значимых слов
+        // не входит ни в бите, ни в материале
+        let realMaterial = "АКТ II (Падение и Испытание):\nОн терял всякую надежду, но встречал рассвет."
+        let realGate = EssayTextGroundingService.beatMaterialOverlap(
+            beat: "Которая надежда встречала рассвет.", material: realMaterial)
+        #expect(realGate.beatWords == 3)
+        #expect(realGate.shared == 3)
+        #expect(realGate.materialWords == 4)
+        #expect(EssayTextGroundingService.isGroundedBeat(realGate))
+
+        // бит, где служебные формы перемешаны с лексемами, теряет только служебные
+        let mixedGate = EssayTextGroundingService.beatMaterialOverlap(
+            beat: "Которая надежда теряла всякую силу.", material: realMaterial)
+        #expect(mixedGate.beatWords == 3)
+        #expect(mixedGate.shared == 2)
+        #expect(EssayTextGroundingService.isGroundedBeat(mixedGate))
+
+        // обратная сторона того же правила: исключение сверяет НАЧАЛО слова, а не ветку
+        // «одна форма внутри другой» — иначе из гейта выпадали бы содержательные слова,
+        // целиком содержащие служебные («буду»⊂«будущее», «после»⊂«последний»,
+        // «есть»⊂«шесть»), и здоровый бит снова браковался бы
+        let protectedMaterial = "АКТ III (Борьба и Упорство):\nБудущее, последняя любовь, шесть и самолёт."
+        let protectedGate = EssayTextGroundingService.beatMaterialOverlap(
+            beat: "Последние друзья, будущее, любовь, шесть, самолёт.", material: protectedMaterial)
+        #expect(protectedGate.beatWords == 6)
+        #expect(protectedGate.shared == 5)
+        #expect(EssayTextGroundingService.isGroundedBeat(protectedGate))
     }
 }

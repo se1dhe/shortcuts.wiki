@@ -16,6 +16,9 @@ struct EssayTextGroundingService: Sendable {
     static let actMaterialCapChars = 900
     static let maxIntroQuoteChars = 160
     static let maxIntroQuoteWords = 12
+    /// Нижний порог интро-реплики: держит гейт `checkIntroQuote` и его же текст notice
+    /// в одном месте — раньше «2» жил в обоих и мог разъехаться
+    static let minIntroQuoteWords = 2
     static let maxBeatChars = 120
     static let fallbackScanSegments = 2
     static let fallbackMinQuoteWords = 3
@@ -28,7 +31,11 @@ struct EssayTextGroundingService: Sendable {
     static let beatMinSharedWords = 2
     static let beatMinSharedShare = 0.30
     /// Детерминированный список русских служебных слов, исключаемых из гейта: без него
-    /// `это / как / все / был / нет` из любого транскрипта считались бы подтверждением бита
+    /// `это / как / все / был / нет` из любого транскрипта считались бы подтверждением бита.
+    /// Словоизменение покрыт ДОСЛОВНО (плюс безопасные кластеры в `serviceStems`): после того
+    /// как гейт стал сверять слова по стеблу, исключение по одной форме переставало закрывать
+    /// падежи («которого»/«которым»), и невыписанные местоимения стемились ДРУГ С ДРУГОМ,
+    /// набирая порог на пустом месте.
     static let serviceWords: Set<String> = [
         "это", "этот", "эта", "эти", "этого", "этой", "этому", "этим", "этих", "этом",
         "тот", "те", "того", "той", "тем", "тех", "том", "такой", "такая", "такие", "такое",
@@ -37,12 +44,37 @@ struct EssayTextGroundingService: Sendable {
         "он", "она", "оно", "они", "его", "её", "ее", "им", "их", "нам", "нас",
         "вас", "вы", "мы", "ты", "тебя", "тобой", "меня", "мной", "мне", "тебе", "себе", "себя",
         "наш", "наша", "наши", "наше", "ваш", "ваша", "ваши", "ваше", "мой", "моя", "мои", "моё",
+        // Стебли «твой»/«весь» после морфологического допуска совпадали бы с любой формой
+        // («твоему», «всем»); без них выдуманный бит набирал бы порог на местоимениях.
+        "твой", "твоя", "твои", "твоё", "твое", "твоей", "твоему", "твоего", "твоем", "твоею",
+        "весь", "вся", "всю", "всею", "всему", "всея",
         "свой", "своя", "свои", "своё", "сам", "сама", "сами", "само",
         "бы", "был", "была", "было", "были", "буду", "будешь", "будет", "будем", "будете", "будут",
         "есть", "быть", "нет", "да", "ни", "не", "но", "или", "же", "ли", "ну", "ведь",
         "будто", "словно", "все", "всё", "всего", "всем", "всех", "очень", "уже", "ещё", "еще",
         "только", "лишь", "просто", "вот", "вон", "там", "тут", "здесь", "где", "куда", "откуда",
-        "когда", "почему", "потому", "если", "хотя", "после", "перед", "ради", "каждый"
+        "когда", "почему", "потому", "если", "хотя", "после", "перед", "ради", "каждый",
+        // Неполные парадигмы местоимений считались значимыми словами и, стемясь ДРУГ С ДРУГОМ,
+        // набирали порог: бит «Который других самых» против материала с теми же формами давал
+        // 2 совпадения из 3 (≥ beatMinSharedWords и ≥ beatMinSharedShare) при нулевом содержании.
+        // Здесь по форме на каждое словоизменение; безопасные кластеры вынесены в `serviceStems`.
+        "который", "которых",
+        "другой", "другая", "другие", "других", "другими", "другое", "другую",
+        "даже", "чего", "него", "неё", "нее", "ней", "ним",
+        "любой", "любая", "любые", "любого", "любое", "любом", "любому", "любым", "любыми", "любых", "любую",
+        "самый", "самая", "саму", "самого", "самой", "самых", "самое", "самим",
+        "всякий", "всякая", "всякого", "всякую",
+        "каждого", "каждая", "каждую"
+    ]
+
+    /// Безопасные кластеры служебных словоформ, опознаваемые по первым четырём буквам.
+    /// В `serviceWords` их невозможно перечислить падежами (слишком много), а стеблевой допуск
+    /// гейта обязан симметрично исключать целые семейства. Сюда входят только начала, под
+    /// которые не подпадает ни одно содержательное слово: «любы»/«друг»/«само»/«нико» исключены
+    /// сознательно — они съедали «любовь», «друг», «самолёт», «Николай».
+    static let serviceStems: Set<String> = [
+        "кото", "кажд", "всяк", "тако", "таки", "како", "каки", "самы",
+        "никт", "ничт", "ниче"
     ]
 
     private static let logger = Logger(subsystem: "app.shortcast", category: "EssayTexts")
@@ -61,8 +93,20 @@ struct EssayTextGroundingService: Sendable {
     private struct Candidate {
         let text: String
         let range: ClosedRange<Double>
+        /// Лексемы темы, прозвучавшие в реплике — первичный признак
         let score: Int
+        /// Значимые слова реплики — содержательность, вторичный признак
+        let weight: Int
         let start: Double
+
+        /// Лексемы темы → содержательность → хронология. Хронология осталась последним
+        /// признаком намеренно, но одной ей трёхсловесная выбросышка («Ну всё, готово.»),
+        /// не набравшая ни одной лексемы темы, обгоняла на карточке тезисный монолог акта.
+        func preferred(than other: Candidate) -> Bool {
+            if score != other.score { return score > other.score }
+            if weight != other.weight { return weight > other.weight }
+            return start < other.start
+        }
     }
 
     /// Итог LLM-части стадии: тексты (могут не собраться) + обрывал ли поток таймаут гонки
@@ -277,24 +321,108 @@ struct EssayTextGroundingService: Sendable {
         return (verified.text, verified.range)
     }
 
-    /// Публичная верификация + флаг обрезки: `apply` печатает ровно одну notice на укорочение,
-    /// а не по строке на каждого перебранного кандидата.
+    /// Публичная верификация + флаг обрезки: `apply` печатает ровно одну notice на укорочение
+    /// и ровно одну — на причину браковки кандидата LLM, а не по строке на каждого перебранного
+    /// кандидата (цикл дословных реплик темы остаётся без отдельных notice).
     static func verifiedIntroQuote(_ quote: String, transcript: Transcript, essaySegments: [TimeSegment])
         -> (text: String, range: ClosedRange<Double>, truncated: Bool)? {
-        let clean = quote.trimmingCharacters(in: CharacterSet(charactersIn: "«»\"\" ' "))
-        guard !clean.isEmpty else { return nil }
-        let words = clean.split(whereSeparator: { $0.isWhitespace })
-        guard words.count >= 2, words.count <= maxIntroQuoteWords else { return nil }
+        if case .verified(let text, let range, let truncated) = checkIntroQuote(
+            quote, transcript: transcript, essaySegments: essaySegments) {
+            return (text, range, truncated)
+        }
+        return nil
+    }
 
-        guard let located = TranscriptMomentSearchService().locateQuote(clean, in: transcript),
-              located.1 >= TranscriptMomentSearchService.momentMatchThreshold else { return nil }
-        guard let clipped = montageClippedRange(located.0, essaySegments: essaySegments) else { return nil }
+    /// Причина, по которой интро-кандидат НЕ прошёл верификацию (для одной notice деградации).
+    /// Порядок case'ов = порядок гейтов в `checkIntroQuote`; подтверждённый кандидат — `nil`.
+    enum IntroRejection: Sendable, Equatable {
+        case tooShort(words: Int)
+        case tooLong(words: Int)
+        case notLocated(words: Int)
+        case weakMatch(words: Int, score: Double)
+        case outsideMontage(words: Int, score: Double, located: ClosedRange<Double>, montageSegments: Int)
+        case emptySlice(words: Int, score: Double, range: ClosedRange<Double>)
+    }
+
+    /// Диагностика отказа той же проверки, что делает `verifiedIntroQuote`: чистая, без LLM,
+    /// второй копии гейтов нет. Нужна потому, что молчаливая браковка кандидата выглядела
+    /// в логе как здоровая работа — «кандидат 72 симв.» и «скан Акта I — 15 симв.» шли подряд.
+    static func introRejection(_ quote: String, transcript: Transcript, essaySegments: [TimeSegment])
+        -> IntroRejection? {
+        if case .rejected(let rejection) = checkIntroQuote(
+            quote, transcript: transcript, essaySegments: essaySegments) {
+            return rejection
+        }
+        return nil
+    }
+
+    /// Одна notice с причиной браковки: длины кандидата, оценка нечёткого поиска и порог —
+    /// то, чего не хватало, чтобы отличить «модель сфантазировала» от «поиск не дотянул».
+    static func introRejectionNotice(candidate: String, rejection: IntroRejection) -> String {
+        let threshold = Int(TranscriptMomentSearchService.momentMatchThreshold)
+        let detail: String
+        switch rejection {
+        case .tooShort(let words):
+            detail = "слов \(words) — нужно минимум \(minIntroQuoteWords)"
+        case .tooLong(let words):
+            detail = "слов \(words) — сверх каппы \(maxIntroQuoteWords)"
+        case .notLocated(let words):
+            detail = "слов \(words) — нечёткий поиск не нашёл в транскрипте ни одного окна (порог \(threshold))"
+        case .weakMatch(let words, let score):
+            detail = "слов \(words) — лучшая оценка поиска \(Self.scoreText(score)) ниже порога \(threshold)"
+        case .outsideMontage(let words, let score, let located, let montageSegments):
+            detail = "слов \(words) — оценка поиска \(Self.scoreText(score)), найденный диапазон "
+            + "\(Self.rangeText(located)) не пересекает монтаж из \(montageSegments) сегм."
+        case .emptySlice(let words, let score, let range):
+            detail = "слов \(words) — оценка поиска \(Self.scoreText(score)), диапазон "
+            + "\(Self.rangeText(range)) после обрезки по монтажу пуст"
+        }
+        return "интро-кандидат LLM отвергнут: \(candidate.count) симв., \(detail)"
+    }
+
+    /// Оценка поиска с одним знаком после точки: «39.5 ниже порога 40» — это причина,
+    /// а «40 ниже порога 40» (%.0f округляет 39.5 вверх) выглядит как внутренний дефект
+    private static func scoreText(_ score: Double) -> String {
+        String(format: "%.1f", score)
+    }
+
+    private static func rangeText(_ range: ClosedRange<Double>) -> String {
+        String(format: "%.1f-%.1f", range.lowerBound, range.upperBound)
+    }
+
+    /// Единственная последовательность гейтов верификации интро-строки: решение для
+    /// `verifiedIntroQuote` и причина отказа для notice берутся отсюда.
+    private static func checkIntroQuote(_ quote: String, transcript: Transcript, essaySegments: [TimeSegment])
+        -> IntroCheckResult {
+        let clean = quote.trimmingCharacters(in: CharacterSet(charactersIn: "«»\"\" ' "))
+        let words = clean.split(whereSeparator: { $0.isWhitespace }).count
+        guard !clean.isEmpty, words >= minIntroQuoteWords else { return .rejected(.tooShort(words: words)) }
+        guard words <= maxIntroQuoteWords else { return .rejected(.tooLong(words: words)) }
+
+        guard let located = TranscriptMomentSearchService().locateQuote(clean, in: transcript) else {
+            return .rejected(.notLocated(words: words))
+        }
+        guard located.1 >= TranscriptMomentSearchService.momentMatchThreshold else {
+            return .rejected(.weakMatch(words: words, score: located.1))
+        }
+        guard let clipped = montageClippedRange(located.0, essaySegments: essaySegments) else {
+            return .rejected(.outsideMontage(words: words, score: located.1, located: located.0,
+                                             montageSegments: essaySegments.count))
+        }
 
         let found = transcript.slice(start: clipped.range.lowerBound,
                                      end: clipped.range.upperBound).trimmed
-        guard !found.isEmpty else { return nil }
+        guard !found.isEmpty else {
+            return .rejected(.emptySlice(words: words, score: located.1, range: clipped.range))
+        }
         let capped = capIntroQuote(found)
-        return (capped.text, clipped.range, clipped.shrunk || capped.truncated)
+        return .verified(text: capped.text, range: clipped.range,
+                         truncated: clipped.shrunk || capped.truncated)
+    }
+
+    private enum IntroCheckResult {
+        case verified(text: String, range: ClosedRange<Double>, truncated: Bool)
+        case rejected(IntroRejection)
     }
 
     /// Кластер нечёткого поиска шире самой реплики: берём только его часть, попавшую
@@ -329,7 +457,8 @@ struct EssayTextGroundingService: Sendable {
     }
 
     /// Детерминированный скан первых сегментов Акта I: дословная реплика транскрипта,
-    /// значит деградация интро тоже заземлена. Ранжирование по лексемам темы, затем хронология.
+    /// значит деградация интро тоже заземлена. Ранжирование: лексемы темы, затем число
+    /// значимых слов (содержательность), затем хронология — пороги отбора не тронуты.
     /// Окном служит НЕ разброс первых сегментов, а сами интервалы монтажа: реплика из
     /// разрыва между отобранными сценами звучать не будет, а на карточке стала бы «цитатой».
     static func fallbackIntroQuote(actSegments: [TimeSegment], transcript: Transcript,
@@ -361,11 +490,11 @@ struct EssayTextGroundingService: Sendable {
             let lower = segment.text.lowercased()
             let score = keywords.reduce(0) { $0 + (lower.contains($1) ? 1 : 0) }
             let heard = max(window.lowerBound, segment.start)...min(window.upperBound, segment.end)
-            let candidate = Candidate(text: segment.text, range: heard, score: score, start: segment.start)
-            // лексемы темы важнее хронологии; при равном счёте — более ранняя реплика
-            if let current = best,
-               !(candidate.score > current.score
-                 || (candidate.score == current.score && candidate.start < current.start)) { continue }
+            let candidate = Candidate(text: segment.text, range: heard, score: score,
+                                      weight: contentWords(segment.text).count, start: segment.start)
+            // лексемы темы важнее всего остального, при равном счёте — более содержательная
+            // реплика, и только при равенстве обеих — более ранняя (детерминировано)
+            if let current = best, !candidate.preferred(than: current) { continue }
             best = candidate
         }
         return best.map { (text: $0.text, range: $0.range) }
@@ -392,6 +521,8 @@ struct EssayTextGroundingService: Sendable {
 
             // Ровно тот гейт, ради которого затевался пакет: бит обязан описывать СЦЕНЫ акта.
             // Одно совпавшее слово при блоке материала в 900 символов открывало gate выдуманной прозе.
+            // Слова сравниваются с учётом окончаний — иначе падеж/число молча браковали
+            // здоровую композицию модели и на экран шёл огрызок первой реплики.
             if index < actMaterials.count, !actMaterials[index].isEmpty {
                 let gate = beatMaterialOverlap(beat: beat, material: actMaterials[index])
                 if !isGroundedBeat(gate) {
@@ -420,20 +551,22 @@ struct EssayTextGroundingService: Sendable {
     }
 
     /// Бит заземлён, только если ≥2 значимых слова бита прозвучали в материале акта
-    /// и составляют ≥30% значимых слов самого бита
+    /// (в любой словоформе) и составляют ≥30% значимых слов самого бита
     static func isGroundedBeat(_ gate: (shared: Int, beatWords: Int, materialWords: Int)) -> Bool {
         guard gate.beatWords > 0, gate.materialWords > 0 else { return false }
         return gate.shared >= beatMinSharedWords
             && Double(gate.shared) / Double(gate.beatWords) >= beatMinSharedShare
     }
 
-    /// Формат одной notice на отвергнутый бит (общий для стадии заземления и перепроверки ревью)
+    /// Формат одной notice на отвергнутый бит (общий для стадии заземления и перепроверки ревью).
+    /// Числа описывают ровно то, что сравнивалось: значимые слова бита, сколько из них нашли
+    /// в материале с учётом окончаний, порог и объём материала.
     static func beatRejectionNotice(index: Int, beat: String,
                                     gate: (shared: Int, beatWords: Int, materialWords: Int),
                                     stage: String) -> String {
         "бит акта \(index + 1) \(stage) не подтверждён монтажом (бит \(beat.count) симв., "
-        + "общих слов с материалом: \(gate.shared) из \(gate.beatWords) при пороге \(beatMinSharedWords), "
-        + "слов в материале: \(gate.materialWords)) — взят бит реальных реплик"
+        + "общих слов с материалом: \(gate.shared) из \(gate.beatWords) при пороге \(beatMinSharedWords) "
+        + "(совпадение с учётом окончаний), слов в материале: \(gate.materialWords)) — взят бит реальных реплик"
     }
 
     private static func sanitizeTitle(_ raw: String, fallback: String) -> String {
@@ -455,14 +588,41 @@ struct EssayTextGroundingService: Sendable {
         capToWordBoundary(beat, limit: maxBeatChars).text
     }
 
-    /// Бит заземлён, если ≥2 значимых (≥3 букв, не служебных) его слова прозвучали в отобранных
-    /// сценах этого акта. Служебные метки и заголовок блока — не материал, иначе выдуманный бит
+    /// Бит заземлён, если ≥2 значимых (≥3 букв и не служебных: служба проверяется стемом,
+    /// `isServiceWord`) его слова прозвучали в отобранных сценах этого акта
+    /// ХОТЯ БЫ В ОДНОЙ СЛОВОФОРМЕ, и составляют ≥30% значимых слов бита.
+    /// Служебные метки и заголовок блока — не материал, иначе выдуманный бит
     /// проходил бы гейт по слову «борьба» из названия типа акта или по предлогу «и».
     static func beatMaterialOverlap(beat: String, material: String)
         -> (shared: Int, beatWords: Int, materialWords: Int) {
-        let words = materialWords(material)
-        let beatWordSet = contentWords(beat)
-        return (beatWordSet.intersection(words).count, beatWordSet.count, words.count)
+        let fromMaterial = materialWords(material)
+        let fromBeat = contentWords(beat)
+        return (stemSharedCount(beatWords: fromBeat, materialWords: fromMaterial),
+                fromBeat.count, fromMaterial.count)
+    }
+
+    /// Сколько значимых слов бита найдены в материале в любой форме. Счёт по словам бита
+    /// (а не по пересечению множеств): «воспоминание» и «воспоминаний» — одна лексема,
+    /// точный `Set` считал её нулём и гейт выбрасывал всю композицию модели.
+    private static func stemSharedCount(beatWords: Set<String>, materialWords: Set<String>) -> Int {
+        beatWords.reduce(0) { total, word in
+            materialWords.contains(where: { stemMatches(word, $0) }) ? total + 1 : total
+        }
+    }
+
+    /// Зеркало `TranscriptMomentSearchService.wordsMatch` (там ~420): тот же морфологический
+    /// допуск, что у нечёткого поиска цитат, — гейт битов обязан сравнивать слова ровно так,
+    /// как их потом ищет транскрипт. Копия локальная и намеренно маленькая: оригинал —
+    /// `private` метод чужого файла, а второй копии ПОРЯДКА сравнения здесь нет.
+    /// Сознательное и единственное отличие от оригинала: нестрогая ветка (включение/префикс)
+    /// требует ≥4 букв в ОБОИХ словах, иначе трёхбуквенные огрызки лезли бы в материал через
+    /// включение («мир» ⊂ «вымирает») — служебные слова и так отсекает `contentWords`.
+    private static func stemMatches(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        guard lhs.count >= 4, rhs.count >= 4 else { return false }
+        if lhs.contains(rhs) || rhs.contains(lhs) { return true }
+        let prefixLen = min(min(lhs.count, rhs.count), 5)
+        return lhs.prefix(prefixLen) == rhs.prefix(prefixLen)
     }
 
     private static func materialWords(_ block: String) -> Set<String> {
@@ -474,7 +634,17 @@ struct EssayTextGroundingService: Sendable {
     }
 
     private static func contentWords(_ text: String) -> Set<String> {
-        wordSet(text).filter { $0.count >= 3 && !serviceWords.contains($0) }
+        wordSet(text).filter { $0.count >= 3 && !isServiceWord($0) }
+    }
+
+    /// Служебное слово: дословная форма из `serviceWords` либо начало из `serviceStems`.
+    /// Ветку включения/префикса из `stemMatches` здесь использовать НЕЛЬЗЯ: она выкидывала из
+    /// гейта содержательные слова целиком («буду»⊂«будущее», «после»⊂«последний»,
+    /// «есть»⊂«шесть», «когда»⊂«никогда»), а именно такие слова и подтверждают, что бит описывает
+    /// монтаж. Короткие падежи поэтому выписаны в `serviceWords` дословно.
+    private static func isServiceWord(_ word: String) -> Bool {
+        if serviceWords.contains(word) { return true }
+        return word.count >= 4 && serviceStems.contains(where: { word.hasPrefix($0) })
     }
 
     /// Нормализация как у TranscriptMomentSearchService.normalize: буквы/цифры, регистронезависимо
@@ -604,10 +774,17 @@ struct EssayTextGroundingService: Sendable {
 
         var intro: (text: String, range: ClosedRange<Double>, truncated: Bool)?
         var introSource = "нет подтверждённой реплики"
-        if let candidate = introCandidate,
-           let verified = verifiedIntroQuote(candidate, transcript: transcript, essaySegments: arc.segments) {
-            intro = verified
-            introSource = "кандидат LLM подтверждён поиском по транскрипту"
+        if let candidate = introCandidate {
+            switch checkIntroQuote(candidate, transcript: transcript, essaySegments: arc.segments) {
+            case .verified(let text, let range, let truncated):
+                intro = (text, range, truncated)
+                introSource = "кандидат LLM подтверждён поиском по транскрипту"
+            case .rejected(let rejection):
+                // Причина браковки печатается ровно одна и только при отказе: без неё
+                // «интро-кандидат 72 симв.» и следом «скан Акта I — 15 симв.» выглядели
+                // как здоровая работа, хотя модельный текст был выброшен молча
+                Self.logger.notice("\(introRejectionNotice(candidate: candidate, rejection: rejection), privacy: .public)")
+            }
         }
         if intro == nil {
             // дословные реплики темы (WP-D) тоже годятся, но только если попадают в монтаж

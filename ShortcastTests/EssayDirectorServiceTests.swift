@@ -280,10 +280,12 @@ struct EssayDirectorServiceTests {
             into: act,
             additions: [TimeSegment(start: 400, end: 450), TimeSegment(start: 200, end: 250)],
             actType: .catharsis, starved: true, deficitPercent: 88, widenedLowerBound: 760)
-        // новые сегменты хронологически сортируются только между собой и вставляются перед финалом
+        // предфинальный ряд акта 4 сортируется хронологически ВМЕСТЕ с доборкой, а финал
+        // правила 6 остаётся последним: вставка доборки «кучей» перед финалом вернула бы
+        // back-jump, который правило 8 убирает в актах I–III
         #expect(topped.segments == [
-            TimeSegment(start: 100, end: 160), TimeSegment(start: 700, end: 760),
-            TimeSegment(start: 200, end: 250), TimeSegment(start: 400, end: 450), finale
+            TimeSegment(start: 100, end: 160), TimeSegment(start: 200, end: 250),
+            TimeSegment(start: 400, end: 450), TimeSegment(start: 700, end: 760), finale
         ])
         #expect(topped.segments.last == finale)
         // один сегмент в акте — он и есть финал, доборка идёт перед ним
@@ -296,6 +298,23 @@ struct EssayDirectorServiceTests {
             into: act, additions: [TimeSegment(start: 170, end: 200)],
             actType: .catharsis, starved: false, deficitPercent: 10, widenedLowerBound: 900)
             .segments == act)
+    }
+
+    @Test("applyTopUp: акт III добирается в хронологический ряд, а не вставляется перед последней сценой")
+    func testTopUpSortsChronologicallyOutsideCatharsis() {
+        // после правила 8 валидатора порядок актов I–III уже хронологический, а доборка
+        // идёт из окна, расширенного назад: вставка «перед последним сегментом» ставила бы
+        // раннюю сцену после поздней
+        let act = [TimeSegment(start: 5811, end: 5876), TimeSegment(start: 7532, end: 7596)]
+        let topped = EssayDirectorService.applyTopUp(
+            into: act,
+            additions: [TimeSegment(start: 4200, end: 4260), TimeSegment(start: 7700, end: 7740)],
+            actType: .struggle, starved: true, deficitPercent: 30, widenedLowerBound: 4200)
+        #expect(topped.segments == [
+            TimeSegment(start: 4200, end: 4260), TimeSegment(start: 5811, end: 5876),
+            TimeSegment(start: 7532, end: 7596), TimeSegment(start: 7700, end: 7740)
+        ])
+        #expect(topped.notice.contains("добавлено 2 сегм."))
     }
 
     @Test("applyTopUp: строка деградации есть и когда добавить нечего (замеренный D1 молчал)")
@@ -452,5 +471,236 @@ struct EssayDirectorServiceTests {
         // якорь строго последен и не наступает на сцены акта
         #expect(catharsis.segments.count >= 2)
         #expect(catharsis.segments.dropLast().allSatisfy { $0.end <= anchor.start })
+    }
+
+    // MARK: - F2: голодный хвост перекрытого окна не лишает акт меню
+
+    /// Сцена из двух реплик 20с + пауза 4с + 20с: пауза меньше правила склейки, поэтому
+    /// сцена цельная, а конец — завершённая мысль (гейт акта IV).
+    private func bandScene(at start: Double, first: String, second: String) -> [TranscriptSegment] {
+        [
+            TranscriptSegment(start: start, end: start + 20.0, text: first,
+                              avgLogprob: -0.2, noSpeechProb: 0.05),
+            TranscriptSegment(start: start + 24.0, end: start + 44.0, text: second,
+                              avgLogprob: -0.2, noSpeechProb: 0.05)
+        ]
+    }
+
+    /// Свободные сцены в начале окна последнего акта (замер прогона: материал 7768–8083с,
+    /// который нашла эвристика, но не меню). Лексика темы здесь НИКОГДА не самая плотная —
+    /// их не забирает предыдущий акт.
+    private let freeBandStarts: [Double] = [1310.0, 1400.0, 1490.0]
+
+    /// Сцены перекрытия окон, которые предыдущий акт уже смонтировал (замер: 8345–8366с).
+    private let consumedBandStarts: [Double] = [1580.0, 1670.0]
+
+    private func freeBandSegments() -> [TranscriptSegment] {
+        let texts = [
+            ("На трассе снова дождь и ни одного клиента.", "Официантка молча налила кофе и ушла обратно."),
+            ("Станция закрыта, поезд не придёт этой ночью.", "Дежурный только молча кивнул и сел."),
+            ("В зале гудят лампы, и автомат молчит.", "Он оставил пальто на спинке стула.")
+        ]
+        return freeBandStarts.enumerated().flatMap { index, start in
+            bandScene(at: start, first: texts[index].0, second: texts[index].1)
+        }
+    }
+
+    private func consumedBandSegments() -> [TranscriptSegment] {
+        let texts = [
+            ("Твоё эго здесь давно стало врагом внутри человека.", "Разум теряет контроль, и игра заканчивается признанием."),
+            ("Эго победило того, кто считал себя умным.", "Правда в том, что иллюзия всегда была с тобой.")
+        ]
+        return consumedBandStarts.enumerated().flatMap { index, start in
+            bandScene(at: start, first: texts[index].0, second: texts[index].1)
+        }
+    }
+
+    /// Плотные диалоги начала фильма: 8 сцен по 44с с шагом 90с (20…694с) — материал актов
+    /// I–II. Между 694с и началом окна акта III — тишина, чтобы акт III обязан был искать в
+    /// перекрытии окон.
+    private func makeEarlyDialogues() -> [TranscriptSegment] {
+        let pairs = [
+            ("Здесь нет правил, есть только игра и эго.", "Ты думаешь, что контролируешь стол, но стол контролирует тебя."),
+            ("Каждый игрок уверен, что он особый и правый.", "Эго не проигрывает — оно просто меняет правила."),
+            ("Он сказал: дом — это не стены, это привычка.", "Ставки растут, а воздух в комнате кончается."),
+            ("Никто не выходит из игры первым, запомни.", "Она запомнила каждое его правило и молчала."),
+            ("Ключ от комнаты носит тот, кто боится выйти.", "Проиграть один раз — значит понять игру целиком."),
+            ("Он считал, что дилер его друг и враг.", "Дилер улыбался и считал чужие страхи."),
+            ("Три карты решают больше, чем тридцать лет.", "Внутри каждого зала есть пустая комната."),
+            ("Он запер её изнутри и назвал это победой.", "Правило первое: не верить своим глазам.")
+        ]
+        return pairs.enumerated().flatMap { index, pair in
+            bandScene(at: 20.0 + Double(index) * 90.0, first: pair.0, second: pair.1)
+        }
+    }
+
+    /// Транскрипт формы прогона 2026-10-18: плотное начало, пять сцен в перекрытии окон
+    /// актов III/IV (две из них забирает предыдущий акт) и почти немой хвост из огрызков.
+    private func makeOverlappedTailTranscript() -> Transcript {
+        Transcript(
+            segments: makeEarlyDialogues() + freeBandSegments() + consumedBandSegments()
+                + garbageTail(from: 1750, to: 1980, count: 12),
+            language: "ru")
+    }
+
+    /// Бит-карта с окнами, перекрывающимися на ±10% фильма (акт III кончается внутри окна
+    /// акта IV) — та самая геометрия, при которой меню акта IV задыхалось.
+    private var overlappingBeats: [FilmBeat] {
+        [
+            FilmBeat(name: "Стол", positionPercentStart: 0, positionPercentEnd: 20,
+                     oneLine: "Игрок садится за стол"),
+            FilmBeat(name: "Ставки", positionPercentStart: 25, positionPercentEnd: 45,
+                     oneLine: "Ставки растут"),
+            FilmBeat(name: "Дверь", positionPercentStart: 50, positionPercentEnd: 70,
+                     oneLine: "Находит открытую дверь"),
+            FilmBeat(name: "Пустой стол", positionPercentStart: 75, positionPercentEnd: 100,
+                     oneLine: "Игроков больше нет")
+        ]
+    }
+
+    @Test("menuMinStart: голодный хвост — старт от границы окна, плотное окно — без изменений")
+    func testMenuMinStartRelaxesOnlyStarvedTail() {
+        let window = 1000.0...2000.0
+        // речь только в первой половине окна: после 1400с окно голодает
+        let silentTail = [TranscriptSegment(start: 1000, end: 1300, text: "Плотный диалог в начале окна.")]
+        #expect(EssayDirectorService.isWindowStarved(segments: silentTail, window: window,
+                                                     minStart: 1400))
+        #expect(EssayDirectorService.menuMinStart(window: window, minStart: 1400,
+                                                  tailStarved: true) == 1000.0)
+        // речь и после minStart: окно плотное, хронологичный старт не трогается
+        let denseTail = silentTail + [TranscriptSegment(start: 1500, end: 1990,
+                                                         text: "Плотный диалог в конце окна.")]
+        #expect(!EssayDirectorService.isWindowStarved(segments: denseTail, window: window,
+                                                      minStart: 1400))
+        #expect(EssayDirectorService.menuMinStart(window: window, minStart: 1400,
+                                                  tailStarved: false) == 1400.0)
+        // minStart уже ≤ границы окна — ослаблять некуда и незачем (в т.ч. ниже границы)
+        #expect(EssayDirectorService.menuMinStart(window: window, minStart: 1000,
+                                                  tailStarved: true) == 1000.0)
+        #expect(EssayDirectorService.menuMinStart(window: window, minStart: 400,
+                                                  tailStarved: true) == 400.0)
+    }
+
+    @Test("relaxedMenuNotice: деградация видна с границами окна, minStart и числом кандидатов")
+    func testRelaxedMenuNoticeCarriesNumbers() {
+        let notice = EssayDirectorService.relaxedMenuNotice(
+            actType: .catharsis, window: 1275.0...2010.0, minStart: 1715.0, menuStart: 1275.0,
+            candidates: 3)
+        #expect(notice.contains("Катарсис и Прорыв"))
+        #expect(notice.contains("хвост окна 1715–2010с голодает"))
+        #expect(notice.contains("границу окна 1275–2010с"))
+        #expect(notice.contains("старт поиска 1715→1275с"))
+        #expect(notice.contains("кандидатов 3"))
+        // пустое меню после ослабления — тоже видно (0, а не тишина)
+        #expect(EssayDirectorService.relaxedMenuNotice(
+            actType: .catharsis, window: 1275.0...2010.0, minStart: 1715.0, menuStart: 1275.0,
+            candidates: 0).contains("кандидатов 0"))
+        // предыдущий акт кончился ЗА пределами этого окна: интервал хвоста не переворачивается
+        let beyond = EssayDirectorService.relaxedMenuNotice(
+            actType: .catharsis, window: 1275.0...1700.0, minStart: 1900.0, menuStart: 1275.0,
+            candidates: 0)
+        #expect(beyond.contains("после хронологичного старта 1900с окна не остаётся"))
+        #expect(!beyond.contains("1900–1700с"))
+    }
+
+    @Test("регресс F2 (прогон 2026-10-18): голодный хвост не лишает акт кандидатов меню")
+    func testStarvedTailMenuRebuiltFromWindowStart() {
+        let transcript = makeOverlappedTailTranscript()
+        let segments = transcript.segments
+        let window = 1275.0...2010.0
+        // предыдущий акт смонтировал материал из перекрытия окон → хронологичный minStart
+        // уходит за всю оставшуюся речь, и прежнее меню давало ноль кандидатов
+        let previous = [TimeSegment(start: 1580, end: 1624), TimeSegment(start: 1670, end: 1714)]
+        let minStart = max(window.lowerBound, (previous.map(\.end).max() ?? 0) + 1.0)
+        #expect(minStart == 1715)
+        #expect(EssayDirectorService.isWindowStarved(segments: segments, window: window,
+                                                     minStart: minStart))
+
+        let menuStart = EssayDirectorService.menuMinStart(
+            window: window, minStart: minStart,
+            tailStarved: EssayDirectorService.isWindowStarved(segments: segments, window: window,
+                                                              minStart: minStart))
+        #expect(menuStart == window.lowerBound)
+
+        let director = LongformNarrativeDirector()
+        let sceneTarget = EssayDirectorService.sceneTargetDuration(budget: 96.0)
+        let strict = director.candidateSceneMenu(
+            from: segments, in: window, minStartTime: minStart, usedRanges: previous,
+            sceneTargetDuration: sceneTarget, concept: concept, actType: .catharsis,
+            cultMoments: [], maxCandidates: EssayActCompositionService.maxMenuCandidates)
+        // так акт IV терял меню: LLM-вызов не получал ни одного id → эвристика 68% заполнения
+        #expect(strict.isEmpty)
+
+        let relaxed = director.candidateSceneMenu(
+            from: segments, in: window, minStartTime: menuStart, usedRanges: previous,
+            sceneTargetDuration: sceneTarget, concept: concept, actType: .catharsis,
+            cultMoments: [], maxCandidates: EssayActCompositionService.maxMenuCandidates)
+        #expect(!relaxed.isEmpty)
+        // меню собирается НЕ позже ослабленного старта и строго внутри окна акта
+        for candidate in relaxed {
+            #expect(candidate.range.start >= window.lowerBound - 0.01)
+            #expect(candidate.range.end <= window.upperBound + 0.01)
+            #expect(candidate.duration >= 10.0)
+            // защита от дублей: материал предыдущего акта не повторяется (тот же буфер, что
+            // у скорера и у валидатора)
+            let buffer = EssayActCompositionService.overlapBufferSeconds
+            for used in previous {
+                let collides = max(used.start - buffer, candidate.range.start)
+                    < min(used.end + buffer, candidate.range.end)
+                #expect(!collides, "кандидат \(candidate.range) наступает на \(used)")
+            }
+        }
+        // кандидаты обязаны взять материал из начала окна, ДО хронологичного minStart —
+        // иначе ослабление старта ничего не дало бы
+        #expect(relaxed.contains { $0.range.start < minStart })
+    }
+
+    @Test("composeArc на перекрытом голодном окне: последний акт получает запас для ревью-свапа")
+    func composeArcKeepsLastActReserveOnStarvedOverlappedTail() async throws {
+        let transcript = makeOverlappedTailTranscript()
+        let filmDuration = 2000.0
+
+        let result = await EssayDirectorService().composeArc(
+            from: transcript,
+            concept: concept,
+            movieTitle: "Бегущий по лезвию 2049",
+            beats: overlappingBeats,
+            cultMoments: [],
+            filmDuration: filmDuration,
+            targetDuration: 480.0,
+            llm: nil
+        ) { _, _ in }
+
+        let windows = result.report.actWindows
+        let catharsisWindow = try #require(windows.last)
+        let previousActEnd = try #require(result.arc.acts[2].segments.map(\.end).max())
+        let minStart = max(catharsisWindow.lowerBound, previousActEnd + 1.0)
+        // форма прогона воспроизведена: предыдущий акт кончился внутри окна акта IV, и хвост
+        // этого окна после хронологичного minStart голодает
+        #expect(minStart > catharsisWindow.lowerBound)
+        #expect(EssayDirectorService.isWindowStarved(segments: transcript.segments,
+                                                     window: catharsisWindow, minStart: minStart))
+
+        // до фикса здесь был пустой список — ревью два раза получало
+        // «правка swap отклонена — сцена/кандидат не найдены или из разных актов»
+        let reserve = result.report.reserveByAct[3]
+        #expect(!reserve.isEmpty)
+        #expect(reserve.contains { $0.range.start < minStart })
+        for candidate in reserve {
+            #expect(candidate.range.start >= catharsisWindow.lowerBound - 0.01)
+            #expect(candidate.range.end <= catharsisWindow.upperBound + 0.01)
+            let buffer = EssayActCompositionService.overlapBufferSeconds
+            for previous in result.arc.acts.prefix(3).flatMap(\.segments) {
+                let collides = max(previous.start - buffer, candidate.range.start)
+                    < min(previous.end + buffer, candidate.range.end)
+                #expect(!collides, "запас акта IV дублирует материал \(previous)")
+            }
+        }
+        // акт IV по-прежнему собран и не выдумывает футажи за пределами плёнки
+        let catharsis = try #require(result.arc.acts.last)
+        #expect(!catharsis.segments.isEmpty)
+        #expect(catharsis.segments.allSatisfy {
+            $0.start >= 0 && $0.end > $0.start && $0.end <= filmDuration + 0.01
+        })
     }
 }

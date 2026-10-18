@@ -373,6 +373,97 @@ struct EssayActCompositionServiceTests {
         #expect(result?.segments.first == TimeSegment(start: 100, end: 160))
     }
 
+    // MARK: - Хронология склейки внутри акта (правило 8, регресс прогона «Идентичность»)
+
+    @Test("validate: акт III выдаёт сцены хронологически, а не в порядке id модели (регресс 18,4,5,10,11,12,13)")
+    func validateStruggleEmitsChronologicalSplice() {
+        // 18 — сцена на 85% фильма (окно акта IV начинается с 7287с ⇒ спойлер), 4..13 — 5811–7740с.
+        // Модель просила 18,4,5,10,11,12,13 ⇒ эссе открывалось фендором и откатывалось на 2500с назад.
+        let candidates = [
+            candidate(4, 5811, 5876, score: 70),
+            candidate(5, 5930, 5996, score: 65),
+            candidate(10, 7532, 7596, score: 60),
+            candidate(11, 7621, 7657, score: 55),
+            candidate(12, 7710, 7729, score: 50),
+            candidate(13, 7700, 7740, score: 45),
+            candidate(18, 8345, 8366, score: 80)
+        ]
+        let selection = ActCompositionSelection(orderedSceneIDs: [18, 4, 5, 10, 11, 12, 13],
+                                                 cultMomentIDs: [], tagline: nil)
+        // бюджет акта III = 780 × 0.35 = 273с; 271с отобранного = 99% ⇒ ни докидки, ни сноса перелёта;
+        // [13] сносится дедупом правила 3 как пересечение с [12] — отсюда «7 просил → 6 сегм.»
+        let result = EssayActCompositionService.validate(
+            selection: selection, candidates: candidates, cultMoments: [],
+            budget: 273, actType: .struggle)
+        #expect(result?.segments == [
+            TimeSegment(start: 5811, end: 5876), TimeSegment(start: 5930, end: 5996),
+            TimeSegment(start: 7532, end: 7596), TimeSegment(start: 7621, end: 7657),
+            TimeSegment(start: 7710, end: 7729), TimeSegment(start: 8345, end: 8366)
+        ])
+        #expect(result?.segments.last == TimeSegment(start: 8345, end: 8366))
+        #expect(result?.dropped == 0)
+        #expect(abs((result?.filledPercent ?? 0) - 271.0 / 273.0) < 0.001)
+
+        // книжка не тронута сортировкой: неизвестный id в перемешанном заказе считает dropped
+        // по-прежнему и даёт тот же набор сегментов в том же хронологическом порядке
+        let withInvalid = EssayActCompositionService.validate(
+            selection: ActCompositionSelection(orderedSceneIDs: [18, 4, 99, 5, 10, 11, 12, 13],
+                                                 cultMomentIDs: [], tagline: nil),
+            candidates: candidates, cultMoments: [], budget: 273, actType: .struggle)
+        #expect(withInvalid?.dropped == 1)
+        #expect(withInvalid?.segments == result?.segments)
+    }
+
+    @Test("validate: акт 4 — предфинальный материал хронологичен, финал правила 6 остаётся последним")
+    func validateCatharsisSortsBodyAndKeepsFinaleLast() {
+        let candidates = [
+            candidate(1, 7621, 7657, score: 60, preview: "Я наконец понял смысл своей жизни."),
+            candidate(2, 8345, 8366, score: 90, preview: "И что они бьют?"),
+            candidate(3, 5811, 5876, score: 50, preview: "Его лучшая разводка заключалась в том, что...")
+        ]
+        let sceneTexts = [
+            1: "Я наконец понял смысл своей жизни.",        // единственный завершённый кандидат в финал
+            2: "И что они бьют?",
+            3: "Его лучшая разводка заключалась в том, что..."
+        ]
+        // порядок модели: [1, 2, 3] — финал стоит первым, замыкает акт обрывок фразы
+        let result = EssayActCompositionService.validate(
+            selection: ActCompositionSelection(orderedSceneIDs: [1, 2, 3], cultMomentIDs: [], tagline: nil),
+            candidates: candidates, cultMoments: [], budget: 130, actType: .catharsis,
+            sceneTexts: sceneTexts)
+        // 122с при бюджете 130 = 94% ⇒ ни докидки, ни сноса; правило 6 ставит [1] в хвост,
+        // правило 8 сортирует остальное по старту: 5811 → 8345 → закреплённый финал 7621
+        #expect(result?.segments == [
+            TimeSegment(start: 5811, end: 5876),
+            TimeSegment(start: 8345, end: 8366),
+            TimeSegment(start: 7621, end: 7657)
+        ])
+        #expect(result?.segments.last == TimeSegment(start: 7621, end: 7657))
+        #expect(result?.dropped == 0)
+    }
+
+    @Test("chronologicalSpliceOrder: тай-брейк по концу, финал акта 4 закреплён, пустой/одиночный вход не трогается")
+    func chronologicalSpliceOrderTieBreaks() {
+        // равные старты → порядок решают концы сегментов
+        let sameStart = [candidate(7, 100, 260), candidate(3, 100, 180)]
+        #expect(EssayActCompositionService.chronologicalSpliceOrder(sameStart, actType: .hook).map(\.id) == [3, 7])
+
+        // акты I–III: полный хронологический порядок из скрембленного заказа модели
+        let scrambled = [candidate(18, 8345, 8366), candidate(5, 5930, 5996), candidate(4, 5811, 5876)]
+        #expect(EssayActCompositionService.chronologicalSpliceOrder(scrambled, actType: .struggle)
+                    .map(\.id) == [4, 5, 18])
+
+        // акт 4: закреплённый финал остаётся последним, даже когда его старт раньше всех
+        let withFinale = scrambled + [candidate(2, 120, 180)]
+        #expect(EssayActCompositionService.chronologicalSpliceOrder(withFinale, actType: .catharsis)
+                    .map(\.id) == [4, 5, 18, 2])
+
+        // вырожденные входы: один сегмент — он и есть финал, пустой вход не трогается
+        #expect(EssayActCompositionService.chronologicalSpliceOrder([candidate(1, 100, 200)], actType: .catharsis)
+                    .map(\.id) == [1])
+        #expect(EssayActCompositionService.chronologicalSpliceOrder([], actType: .catharsis).isEmpty)
+    }
+
     @Test("validate: пустой выбор и nil → nil; тэглайн обрезается до 60 символов")
     func validateEdgeCases() {
         let candidates = [candidate(1, 100, 200)]
@@ -616,5 +707,28 @@ struct EssayActCompositionServiceTests {
             movieTitle: "Револьвер", concept: promptConcept(), budget: 156,
             menuText: promptMenuText(), windowContext: "срез окна", hasCultMoments: false)
         #expect(!blank.contains("ЗАДАЧА АКТА"))
+    }
+
+    @Test("промпт о порядке: склейка по хронометражу, финал pin'ится только в Акте IV")
+    func composeActPromptOrderRuleIsHonestAndConditional() {
+        // акт IV: пинованный validate'ом финал обязан быть обещан модели
+        let catharsis = EssayActCompositionService.composeActSystemPrompt(
+            actType: .catharsis, actTitle: "Катарсис и Прорыв", actBeat: "",
+            movieTitle: "Револьвер", concept: promptConcept(), budget: 156,
+            menuText: promptMenuText(), windowContext: "срез окна")
+        #expect(catharsis.contains("Склейка акта идёт по хронометражу фильма"))
+        #expect(catharsis.contains("Последним id поставь сцену-финал"))
+        // порядок id честен: он решает только дедуп и переполнение, а не последовательность футажей
+        #expect(catharsis.contains("дедупликацию пересечений и что отпадёт при переполнении бюджета"))
+        #expect(!catharsis.contains("для Акта IV"))
+
+        // акты I–III склеиваются строго по хронологии, поэтому просить у них финал-сцену —
+        // обещать то, что валидатор всё равно переставит
+        let downfall = EssayActCompositionService.composeActSystemPrompt(
+            actType: .downfall, actTitle: "Падение героя", actBeat: "Герой теряет контроль",
+            movieTitle: "Револьвер", concept: promptConcept(), budget: 250,
+            menuText: promptMenuText(), windowContext: "срез окна")
+        #expect(downfall.contains("Склейка акта идёт по хронометражу фильма"))
+        #expect(!downfall.contains("сцену-финал"))
     }
 }

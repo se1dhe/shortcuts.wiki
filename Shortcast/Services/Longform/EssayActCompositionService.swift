@@ -257,8 +257,9 @@ struct EssayActCompositionService: Sendable {
     /// в хронологическую позицию, если суммарно ≤ budgetFillMaximum бюджета; (3) дедуп
     /// пересечений с буфером 25с; (4) переполнение — снос с конца порядка LLM, кроме
     /// единственного носителя K-флага; (5) недобор < 85% —
-    /// докидка по score desc; (6) финальная завершённость мысли акта 4. Валидатор никогда
-    /// не изобретает таймкоды и не пересекает границы (правило 7 — они уже нарезаны).
+    /// докидка по score desc; (6) финальная завершённость мысли акта 4; (8) хронологический
+    /// порядок склейки внутри акта (акты I–III по старту сцены, финал акта 4 закреплён в хвосте).
+    /// Валидатор никогда не изобретает таймкоды и не пересекает границы (правило 7 — они уже нарезаны).
     /// `sceneTexts` (id → полный текст сцены) нужен правилу 6: превью кандидата обрезано
     /// на 200 символах и почти всегда «незавершено» само по себе. `conceptTagline` и
     /// `takenTaglines` (дефолты сохраняют компиляцию старых тестов) нужны правилу 9: тэглайн акта
@@ -379,10 +380,55 @@ struct EssayActCompositionService: Sendable {
             }
         }
 
+        // (8) хронология склейки: порядок id, который запросила модель, ничего не знает о таймкодах.
+        // В прогоне «Идентичность» акт III начался сценой 8345с и откатился к 5811с — back-jump на
+        // 2500с плюс спойлер материала акта IV (его окно стартует с 7287с). Счётчики (dropped,
+        // total) к этой точке уже итоговые, поэтому сортировка трогает только порядок.
+        let chronological = Self.chronologicalSpliceOrder(order, actType: actType)
+        if chronological.map(\.id) != order.map(\.id) {
+            Self.logger.notice("validate \(actType.rawValue, privacy: .public): склейка упорядочена хронологически: порядок модели \(Self.idList(order), privacy: .public) → \(Self.idList(chronological), privacy: .public)")
+        }
+        order = chronological
+
         let segments = order.map { TimeSegment(start: $0.range.start, end: $0.range.end) }
         let tagline = sanitizeTagline(selection.tagline, conceptTagline: conceptTagline,
                                       taken: takenTaglines)
         return (segments, tagline, dropped, total / budget)
+    }
+
+    /// Хронологический порядок склейки сегментов акта (правило 8): сортировка по старту сцены,
+    /// детерминистический тай-брейк по концу, затем по id. Акт 4 теряет только предфинальный
+    /// материал: последний элемент — финал, закреплённый правилом 6, — остаётся последним даже
+    /// когда его старт раньше других (иначе `applyTopUp` и рендер теряют опору «финал замыкает акт»).
+    /// Массив на входе — уже после дедупа, сноса перелёта и докидки: ни один id не добавляется
+    /// и не выбрасывается, поэтому `dropped` и `filledPercent` вызывающего кода не меняются.
+    static func chronologicalSpliceOrder(_ scenes: [SceneCandidate],
+                                          actType: LongformActType) -> [SceneCandidate] {
+        guard scenes.count > 1 else { return scenes }
+        let body: ArraySlice<SceneCandidate>
+        let finale: [SceneCandidate]
+        if actType == .catharsis {
+            body = scenes.dropLast()
+            finale = [scenes[scenes.count - 1]]
+        } else {
+            body = scenes[...]
+            finale = []
+        }
+        return body.sorted(by: isEarlierSplice) + finale
+    }
+
+    /// Детерминизм склейки: равные старты разбирают концы, равные концы — id (одинаковый range
+    /// всё равно не переживает дедуп правила 3, так что третья ветка — страховка порядка, а не
+    /// живая ветка).
+    private static func isEarlierSplice(_ left: SceneCandidate, _ right: SceneCandidate) -> Bool {
+        if left.range.start != right.range.start { return left.range.start < right.range.start }
+        if left.range.end != right.range.end { return left.range.end < right.range.end }
+        return left.id < right.id
+    }
+
+    /// Список id для лога: один формат на всю строку, чтобы live-прогон сверялся с `composeAct …`.
+    private static func idList(_ scenes: [SceneCandidate]) -> String {
+        scenes.map(\.id).map(String.init).joined(separator: ",")
     }
 
     /// Id кандидатов, которые остаются единственными носителями запрошенных K-флагов:
@@ -516,6 +562,15 @@ struct EssayActCompositionService: Sendable {
             ? "Включай культовые сцены (КУЛЬТ), если не ломают ритм."
             : "Культ-моментов, подтверждённых транскриптом, в этом окне нет — верни \"cultMoments\": []"
         let cultField = hasCultMoments ? "\"cultMoments\": [1]" : "\"cultMoments\": []"
+        // Порядок id в склейке не задаёт (акт монтируется по хронометражу), но влияет на две
+        // механические вещи: какая сцена переживёт дедуп пересечений и что отпадёт при
+        // переполнении бюджета. Финал-сцена pin'ится только в Акте IV (там её держит validate).
+        let orderRule = "Выбери 2–5 сцен. Склейка акта идёт по хронометражу фильма, поэтому решай "
+            + "какие сцены, а не их порядок; порядок id влияет только на то, какая сцена переживёт "
+            + "дедупликацию пересечений и что отпадёт при переполнении бюджета."
+            + (actType == .catharsis
+                ? " Последним id поставь сцену-финал: она замыкает эссе и обязана завершать мысль."
+                : "")
 
         var lines: [String] = [
             "Ты — монтажёр-режиссёр видео-эссе. Собери АКТ \(romanNumeral(for: actType)) «\(actTitle)» "
@@ -536,7 +591,7 @@ struct EssayActCompositionService: Sendable {
             "КОНТЕКСТ ОКНА АКТА (срез диалогов, только для понимания, не для выбора):",
             windowContext,
             "",
-            "Выбери 2–5 сцен и СТРОГО УПОРЯДОЧИ их по драматургии акта (порядок = порядок в эссе).",
+            orderRule,
             "\(cultRule) Не выдумывай id, таймкоды, имена и события вне списков. "
                 + "Сначала в \"reasoning\" коротко обоснуй выбор (2-3 предложения).",
             "ФОРМАТ — СТРОГО валидный JSON без markdown:",
