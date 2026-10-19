@@ -17,6 +17,8 @@ import Testing
 struct LiveProjectRepairTests {
 
     private static let reportURL = URL(fileURLWithPath: "/tmp/shortcast-live-acceptance.txt")
+    /// Отчёт замера источника диалогов — отдельный файл, чтобы не затирать приёмку монтажа.
+    private static let embeddedReportURL = URL(fileURLWithPath: "/tmp/shortcast-live-embedded.txt")
 
     /// Флаг доходит и как переменная окружения, и как marker-файл: xcodebuild не всегда
     /// пробрасывает окружение хост-приложению теста, а проверять приёмку нужно уметь точно.
@@ -290,6 +292,107 @@ struct LiveProjectRepairTests {
                 "средняя доля речи в эфире \(Int((spoken.meanCoverage * 100).rounded()))% ниже пола клипа")
 
         try await Self.write(lines)
+    }
+
+    // MARK: - Живой контейнер: источник диалогов
+
+    /// Локальные бинарники: каталоги приложения и PATH системы. Скачивания в приёмке нет —
+    /// не нашло бинарник, значит замер не снят, и это записано в отчёт.
+    private func locate(_ name: String) -> URL? {
+        if let resolved = BinaryDownloadService.resolveBinary("bin/\(name)", workingDirectory: nil) {
+            return resolved
+        }
+        for directory in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            let candidate = URL(fileURLWithPath: directory).appendingPathComponent(name)
+            if FileManager.default.isExecutableFile(atPath: candidate.path) { return candidate }
+        }
+        return nil
+    }
+
+    @Test("живой контейнер: диалог читается из авторской дорожки, Whisper не зовётся")
+    func acceptEmbeddedDialogue() async throws {
+        guard Self.isRequested else { return }
+        var lines: [String] = []
+        func record(_ line: String) { lines.append(line) }
+
+        guard let ffmpeg = locate("ffmpeg"), let ffprobe = locate("ffprobe") else {
+            record("ffmpeg/ffprobe не найдены локально — замер дорожки не снят")
+            try await Self.writeEmbedded(lines)
+            return
+        }
+        guard let project = try? await FilmProjectService().listRecentProjects()
+                .first(where: { ($0.transcript?.segments.count ?? 0) > 50 }),
+              FileManager.default.fileExists(atPath: project.sourceMovieURL.path) else {
+            record("нет проекта с транскриптом либо исходный контейнер недоступен — замер не снят")
+            try await Self.writeEmbedded(lines)
+            return
+        }
+
+        let filmDuration = project.durationSeconds
+        record("проект: \(project.movieTitle), исходник \(project.sourceMovieURL.lastPathComponent), \(Int(filmDuration))с")
+
+        let tracks = await EmbeddedSubtitleService.inspectTextTracks(sourceURL: project.sourceMovieURL, ffprobe: ffprobe)
+        record("текстовых дорожек: \(tracks.count) — "
+            + tracks.map { "0:\($0.id) \($0.language ?? "?") «\($0.title ?? "без имени")» \($0.codec)" }.joined(separator: ", "))
+        let audioLanguages = EmbeddedSubtitleService.audioLanguages(
+            of: await MediaExtractor.inspectAudioTracks(sourceURL: project.sourceMovieURL, ffprobe: ffprobe))
+        record("языки аудио: \(audioLanguages.isEmpty ? "нет" : audioLanguages.joined(separator: ", "))")
+
+        guard let track = EmbeddedSubtitleService.pick(
+            candidates: tracks, audioLanguages: audioLanguages, hint: "ru") else {
+            record("дорожка не выбрана — тайминги подписей останутся от Whisper")
+            try await Self.writeEmbedded(lines)
+            Issue.record("из \(tracks.count) дорожек не выбрана ни одна")
+            return
+        }
+        record("выбрана дорожка 0:\(track.id) (\(track.codec), «\(track.title ?? "без имени")», forced: \(EmbeddedSubtitleService.isForcedTrack(track)))")
+
+        guard let extracted = await EmbeddedSubtitleService.extract(
+            sourceURL: project.sourceMovieURL, track: track, ffmpeg: ffmpeg) else {
+            record("извлечение дорожки 0:\(track.id) не удалось")
+            try await Self.writeEmbedded(lines)
+            Issue.record("дорожка 0:\(track.id) не извлеклась")
+            return
+        }
+        let gate = EmbeddedSubtitleService.dialogueGate(extracted, filmDuration: filmDuration)
+        record("гейт диалогов: \(gate.accepted ? "принят" : "отвергнут") — \(gate.report)")
+
+        let repaired = EmbeddedSubtitleService.synthesizeWordTimings(extracted)
+        let coverage = TranscriptMetrics.coverage(segments: repaired.segments, in: 0...filmDuration)
+        let whisperCoverage = project.transcript.map {
+            TranscriptMetrics.coverage(segments: $0.segments, in: 0...filmDuration)
+        } ?? 0
+        record("покрытие речью: дорожка \(EmbeddedSubtitleService.percent(coverage)) против "
+            + "Whisper-кеша \(EmbeddedSubtitleService.percent(whisperCoverage))")
+
+        // Инварианты привязки подписей: у авторской дорожки нет вероятностей декодера
+        // (значит кеш перестал быть Whisper-производным, и второй прогон его не тронет),
+        // каждое слово лежит внутри своей кью, а хвост последнего слова сходится с её концом.
+        let decoderEvidence = repaired.segments.filter { $0.avgLogprob != nil || $0.noSpeechProb != nil }.count
+        let wordless = repaired.segments.filter { !$0.text.isEmpty && $0.words.isEmpty }.count
+        let outsideCue = repaired.segments.reduce(0) { total, segment in
+            total + segment.words.filter { $0.start < segment.start - 0.001 || $0.end > segment.end + 0.001 }.count
+        }
+        let tailDrift = repaired.segments.reduce(0.0) { worst, segment in
+            guard let last = segment.words.max(by: { $0.end < $1.end }) else { return worst }
+            return max(worst, abs(last.end - segment.end))
+        }
+        record("кью \(repaired.segments.count), слов вне своей кью \(outsideCue), кью без слов \(wordless), "
+            + "следов декодера \(decoderEvidence), расхождение хвоста слова \(String(format: "%.3f", tailDrift))с")
+
+        #expect(gate.accepted, "авторская дорожка не прошла гейт диалогов: \(gate.report)")
+        #expect(decoderEvidence == 0, "у авторской дорожки появились вероятности декодера: \(decoderEvidence)")
+        #expect(outsideCue == 0, "слова вылезли за границы кью: \(outsideCue)")
+        #expect(wordless == 0, "кью с текстом остались без пословных таймингов: \(wordless)")
+        #expect(tailDrift < 0.001, "хвост последнего слова не сходится с концом кью: \(tailDrift)с")
+        #expect(coverage > whisperCoverage,
+                "дорожка покрывает речью не больше Whisper-кеша: \(coverage) против \(whisperCoverage)")
+        try await Self.writeEmbedded(lines)
+    }
+
+    private static func writeEmbedded(_ lines: [String]) async throws {
+        try lines.joined(separator: "\n").appending("\n")
+            .write(to: embeddedReportURL, atomically: true, encoding: .utf8)
     }
 
     private static func write(_ lines: [String]) async throws {

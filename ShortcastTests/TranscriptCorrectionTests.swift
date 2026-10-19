@@ -9,9 +9,21 @@ struct TranscriptCorrectionTests {
 
     @Test("Подозрительный сегмент из одного слова помечается tooShort")
     func testTooShortFlag() {
-        let segment = TranscriptSegment(start: 0, end: 1.0, text: "Да")
+        let segment = TranscriptSegment(start: 0, end: 1.0, text: "Да", avgLogprob: -0.4, noSpeechProb: 0.1)
         #expect(TranscriptSuspicion.flags(for: segment) == [.tooShort])
         #expect(TranscriptSuspicion.isSuspicious(segment))
+    }
+
+    @Test("Авторовая дорожка без вероятностей декодера не теряет однословные реплики")
+    func testAuthoringTrackCuesAreNeverSuspicious() {
+        // 13.4% кью полной диалоговой дорожки однословные («Да.», «Уходи.») — без следов
+        // работы декодера это настоящие реплики, а не галлюцинация Whisper.
+        let oneWord = TranscriptSegment(start: 100, end: 101, text: "Да")
+        #expect(TranscriptSuspicion.flags(for: oneWord) == [])
+        #expect(!TranscriptSuspicion.isSuspicious(oneWord))
+
+        let repeated = TranscriptSegment(start: 102, end: 108, text: "нет нет нет нет нет")
+        #expect(TranscriptSuspicion.flags(for: repeated) == [])
     }
 
     @Test("Низкий avgLogprob помечается lowConfidence")
@@ -28,10 +40,10 @@ struct TranscriptCorrectionTests {
 
     @Test("Токен, повторённый 4+ раза подряд, помечается repetitionLoop")
     func testRepetitionLoopFlag() {
-        let loop = TranscriptSegment(start: 0, end: 4.0, text: "поехали поехали поехали поехали")
+        let loop = TranscriptSegment(start: 0, end: 4.0, text: "поехали поехали поехали поехали", avgLogprob: -0.4)
         #expect(TranscriptSuspicion.flags(for: loop) == [.repetitionLoop])
 
-        let triple = TranscriptSegment(start: 0, end: 3.0, text: "поехали поехали поехали")
+        let triple = TranscriptSegment(start: 0, end: 3.0, text: "поехали поехали поехали", avgLogprob: -0.4)
         #expect(!TranscriptSuspicion.flags(for: triple).contains(.repetitionLoop))
     }
 

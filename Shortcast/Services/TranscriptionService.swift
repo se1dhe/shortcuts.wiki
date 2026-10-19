@@ -126,17 +126,205 @@ final class TranscriptionService {
     /// instead of the default `~/Documents/huggingface/`.
     /// `initialPrompt` — стартовая подсказка декодера (название фильма, имена героев);
     /// применяется только на Whisper-пути, сайдкар её не трогает.
-    func transcript(for videoURL: URL, languageHint: String = "", modelCacheDir: URL? = nil, initialPrompt: String? = nil, progress: (@Sendable (Double) -> Void)? = nil) async throws -> Transcript {
-        if let parsed = Self.loadSidecar(for: videoURL) {
+    /// `sourceURL` — исходный контейнер фильма (`sourceMovieURL` проекта): прокси нормализуется
+    /// с `-sn -dn`, и встроенные субтитры есть только в исходнике. nil → дорожку не читаем,
+    /// поведение ровно как раньше (сайдкар, затем Whisper).
+    func transcript(for videoURL: URL, languageHint: String = "", modelCacheDir: URL? = nil, initialPrompt: String? = nil, sourceURL: URL? = nil, progress: (@Sendable (Double) -> Void)? = nil) async throws -> Transcript {
+        let existing = Self.loadSidecar(for: videoURL)
+        // Рабочий каталог нужен, чтобы найти ffmpeg/ffprobe так же, как остальной конвейер.
+        let workingDirectory = modelCacheDir?.deletingLastPathComponent()
+
+        // Дорожка заменяет ТОЛЬКО Whisper-кеш: авторовый SRT/JSON уже точный, и
+        // переизвлекать его незачем — после первой замены кеш перестает быть Whisper-производным.
+        if let existing, Self.isWhisperDerived(existing) {
+            if let repaired = await embeddedTranscript(
+                sourceURL: sourceURL, videoURL: videoURL, languageHint: languageHint,
+                workingDirectory: workingDirectory, replacing: existing) {
+                phase = .ready
+                return repaired
+            }
             phase = .ready
-            return parsed
+            return existing
         }
+
+        if let existing {
+            phase = .ready
+            return existing
+        }
+
+        // Кеша нет вовсе: сначала пробуем текстовую дорожку исходника — секунды ffmpeg
+        // вместо 74 минут Whisper, — и только если дорожки нет/она не диалоговая, зовём Whisper.
+        if let extracted = await embeddedTranscript(
+            sourceURL: sourceURL, videoURL: videoURL, languageHint: languageHint,
+            workingDirectory: workingDirectory, replacing: nil) {
+            phase = .ready
+            return extracted
+        }
+
         return try await transcribeOnDevice(videoURL, languageHint: languageHint, modelCacheDir: modelCacheDir, initialPrompt: initialPrompt, progress: progress)
     }
 
     /// True when a usable transcript exists without needing Whisper.
     static func hasSidecar(for videoURL: URL) -> Bool {
         findSidecar(for: videoURL) != nil
+    }
+
+    /// Ремонт УЖЕ СОХРАНЁННОГО в проекте транскрипта авторской дорожкой плёнки.
+    /// Нужен потому, что конвейер подставляет `project.transcript` до вызова `transcript(for:)`
+    /// и на готовом фильме дорожка иначе не подключилась бы никогда. Никогда не зовёт Whisper:
+    /// nil означает «остаётся имеющийся кеш», а не «посчитаем заново».
+    /// Тот же порядок, что в `transcript(for:)`: только Whisper-производный кеш и только
+    /// дорожка, прошедшая гейт диалогов.
+    func repairedCachedTranscript(
+        fromEmbeddedTrackFor videoURL: URL,
+        existing: Transcript,
+        languageHint: String,
+        modelCacheDir: URL?,
+        sourceURL: URL?
+    ) async -> Transcript? {
+        guard Self.isWhisperDerived(existing) else { return nil }
+        return await embeddedTranscript(
+            sourceURL: sourceURL,
+            videoURL: videoURL,
+            languageHint: languageHint,
+            workingDirectory: modelCacheDir?.deletingLastPathComponent(),
+            replacing: existing
+        )
+    }
+
+    // MARK: - Встроенная текстовая дорожка
+
+    /// Кеш, порождённый Whisper, отличается от авторовой дорожки вероятностями декодера
+    /// (`avgLogprob`); у SRT/VTT-парсера их не бывает вовсе.
+    nonisolated static func isWhisperDerived(_ transcript: Transcript) -> Bool {
+        transcript.segments.contains { $0.avgLogprob != nil }
+    }
+
+    /// Приоритет дорожки над кешем: истина только когда кеш — Whisper-производный И
+    /// встроенная дорожка прошла гейт диалогов. Иначе остаётся прежний сайдкар.
+    nonisolated static func shouldPreferEmbedded(
+        sidecar: Transcript?,
+        filmDuration: Double,
+        embedded: Transcript?
+    ) -> Bool {
+        guard let sidecar, isWhisperDerived(sidecar) else { return false }
+        guard let embedded, !embedded.segments.isEmpty, filmDuration > 0 else { return false }
+        return EmbeddedSubtitleService.dialogueGate(embedded, filmDuration: filmDuration).accepted
+    }
+
+    /// Хронометраж фильма для гейта: читается из контейнера, для которого просят
+    /// транскрипт (прокси — тот же таймлайн, что и у исходника).
+    nonisolated static func filmDuration(of url: URL) async -> Double? {
+        let asset = AVURLAsset(url: url)
+        guard let duration = try? await asset.load(.duration) else { return nil }
+        let seconds = CMTimeGetSeconds(duration)
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        return seconds
+    }
+
+    /// Кеш перезаписывается на месте, поэтому Whisper-пары SRT/JSON сначала сохраняются
+    /// копией `<имя>.whisper.bak.*` — единственный откат без перепрогона Whisper. Существующий
+    /// бэкап не перетирается: повторный прогон чинит уже авторскую дорожку, а не исходник.
+    /// Возвращает число записанных файлов (0 — кеша на диске нет, откат не нужен).
+    @discardableResult
+    static func backupWhisperSidecars(for videoURL: URL) -> Int {
+        guard let srt = findSidecar(for: videoURL) else { return 0 }
+        let fm = FileManager.default
+        var written = 0
+        for url in [srt, jsonSidecarURL(besideSRT: srt)] where fm.fileExists(atPath: url.path) {
+            let destination = url.deletingPathExtension()
+                .appendingPathExtension("whisper.\(url.pathExtension)")
+                .appendingPathExtension("bak")
+            guard !fm.fileExists(atPath: destination.path) else { continue }
+            do {
+                try fm.copyItem(at: url, to: destination)
+                written += 1
+            } catch {
+                Self.log("копия Whisper-кеша не записана (\(error)): \(url.lastPathComponent)")
+            }
+        }
+        return written
+    }
+
+    /// Пытается достать диалог из текстовой дорожки `sourceURL`: прогон гейта, синтез
+    /// пословных таймингов и перезапись сайдкаров рядом с прокси (это и есть ремонт
+    /// готового фильма без Whisper). Ровно одна `.notice` на каждый исход; nil — значит
+    /// «идём штатным путём» (кеш или Whisper).
+    func embeddedTranscript(
+        sourceURL: URL?,
+        videoURL: URL,
+        languageHint: String,
+        workingDirectory: URL?,
+        replacing existing: Transcript?
+    ) async -> Transcript? {
+        let baselineCues = existing?.segments.count ?? 0
+        let fallbackNote = existing == nil ? "идём Whisper" : "остаётся кеш"
+        guard let sourceURL, FileManager.default.fileExists(atPath: sourceURL.path) else {
+            // Исходного контейнера нет (прокси = исходник) — это не деградация, тихий отказ.
+            return nil
+        }
+        guard let filmDuration = await Self.filmDuration(of: videoURL) else {
+            Self.log("хронометраж недоступен (0.00 с): встроенная дорожка не проверялась, кью \(baselineCues) — \(fallbackNote)")
+            return nil
+        }
+
+        let tracks = await EmbeddedSubtitleService.inspectTextTracks(sourceURL: sourceURL, workingDirectory: workingDirectory)
+        guard !tracks.isEmpty else {
+            Self.log("текстовых дорожек в контейнере 0 против кью \(baselineCues) — \(fallbackNote)")
+            return nil
+        }
+        let audioLanguages = await Self.audioLanguageCodes(sourceURL: sourceURL, workingDirectory: workingDirectory)
+        guard let track = EmbeddedSubtitleService.pick(
+            candidates: tracks,
+            audioLanguages: audioLanguages,
+            hint: languageHint
+        ) else {
+            Self.log("ни одна из \(tracks.count) текстовых дорожек не совпала с \(audioLanguages.count) языками аудио (hint «\(languageHint.trimmed.isEmpty ? "пусто" : languageHint.trimmed)», кью \(baselineCues)) — \(fallbackNote)")
+            return nil
+        }
+
+        guard let ffmpeg = try? await BinaryDownloadService.ensureAvailable(.ffmpeg, workingDirectory: workingDirectory) else {
+            Self.log("ffmpeg недоступен: дорожка 0:\(track.id) не извлечена, кью \(baselineCues) — \(fallbackNote)")
+            return nil
+        }
+        guard let extracted = await EmbeddedSubtitleService.extract(sourceURL: sourceURL, track: track, ffmpeg: ffmpeg) else {
+            Self.log("дорожка 0:\(track.id) (\(track.codec)) не извлеклась: кью 0 против \(baselineCues) — \(fallbackNote)")
+            return nil
+        }
+
+        let gate = EmbeddedSubtitleService.dialogueGate(extracted, filmDuration: filmDuration)
+        let accepted = existing == nil
+            ? gate.accepted
+            : Self.shouldPreferEmbedded(sidecar: existing, filmDuration: filmDuration, embedded: extracted)
+        guard accepted else {
+            Self.log("гейт отверг встроенную дорожку 0:\(track.id): \(gate.report) — \(fallbackNote)")
+            return nil
+        }
+
+        let repaired = EmbeddedSubtitleService.synthesizeWordTimings(extracted)
+        let backedUp = existing == nil ? 0 : Self.backupWhisperSidecars(for: videoURL)
+        Self.saveSidecar(transcript: repaired, for: videoURL)
+
+        let embeddedCoverage = TranscriptMetrics.coverage(segments: repaired.segments, in: 0...filmDuration)
+        let baselineCoverage = existing
+            .map { TranscriptMetrics.coverage(segments: $0.segments, in: 0...filmDuration) } ?? 0
+        let rawLanguage = track.language ?? "?"
+        let code = EmbeddedSubtitleService.normalizeLanguageCode(track.language) ?? "?"
+        Self.log("встроенная дорожка вместо Whisper: кью \(repaired.segments.count) против \(baselineCues), "
+            + "покрытие \(EmbeddedSubtitleService.percent(embeddedCoverage)) против "
+            + "\(EmbeddedSubtitleService.percent(baselineCoverage)), язык \(code) из \(rawLanguage), "
+            + "копий Whisper-кеша \(backedUp)")
+        return repaired
+    }
+
+    /// Языки аудиодорожек исходника в порядке предпочтения — по ним и выбирается
+    /// текстовая дорожка (диалог обязан соответствовать звучащему дабляжу).
+    private nonisolated static func audioLanguageCodes(sourceURL: URL, workingDirectory: URL?) async -> [String] {
+        guard let ffprobe = try? await BinaryDownloadService.ensureAvailable(.ffprobe, workingDirectory: workingDirectory) else {
+            return []
+        }
+        let tracks = await MediaExtractor.inspectAudioTracks(sourceURL: sourceURL, ffprobe: ffprobe)
+        return EmbeddedSubtitleService.audioLanguages(of: tracks)
     }
 
     // MARK: - WhisperKit path
@@ -430,6 +618,10 @@ final class TranscriptionService {
         var currentStart: Double?
         var currentEnd: Double?
         var currentTextLines: [String] = []
+        /// Пустая строка — разделитель кью в SRT/VTT. После неё строка из одних цифр —
+        /// номер СЛЕДУЮЩЕЙ кью, а не текст: без этой проверки «27» приклеивалось к
+        /// предыдущей реплике («…не натаскать в дом грязь. 27») и выходило на экран.
+        var afterBlankLine = false
         
         func commitSegment() {
             if let s = currentStart, let e = currentEnd {
@@ -446,6 +638,7 @@ final class TranscriptionService {
         for line in lines {
             if line.contains("-->") {
                 commitSegment()
+                afterBlankLine = false
                 let parts = line.components(separatedBy: "-->")
                 if parts.count == 2, let s = timecode(parts[0]), let e = timecode(parts[1]) {
                     currentStart = s
@@ -454,8 +647,13 @@ final class TranscriptionService {
             } else {
                 if currentStart != nil {
                     let trimmedLine = line.trimmingCharacters(in: .whitespaces)
-                    if !trimmedLine.isEmpty {
-                        currentTextLines.append(trimmedLine)
+                    if trimmedLine.isEmpty {
+                        afterBlankLine = true
+                    } else {
+                        if !(afterBlankLine && trimmedLine.allSatisfy(\.isNumber)) {
+                            currentTextLines.append(trimmedLine)
+                        }
+                        afterBlankLine = false
                     }
                 }
             }

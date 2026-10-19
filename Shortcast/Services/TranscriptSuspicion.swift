@@ -21,9 +21,18 @@ enum TranscriptSuspicion {
     /// Один и тот же токен 4+ раза подряд — классическая зацикленная галлюцинация STT.
     private static let repetitionRun = 4
 
+    /// Текстовые признаки («вырожденная» и «зацикленная» строка) значат только для
+    /// расшифровки: они описывают сбой декодера. У авторовых субтитров вероятностей нет
+    /// вовсе, и без этого условия однословная реплика («Да.») считалась бы галлюцинацией —
+    /// по замеру полной диалоговой дорожки 13.4% кью однословные, и все они настоящие.
+    private static func hasDecoderEvidence(_ segment: TranscriptSegment) -> Bool {
+        segment.avgLogprob != nil || segment.noSpeechProb != nil
+    }
+
     static func flags(for segment: TranscriptSegment) -> [SuspicionFlag] {
         var flags: [SuspicionFlag] = []
-        if segment.text.split(whereSeparator: { $0.isWhitespace }).count <= Self.maxCleanWords {
+        let evidence = hasDecoderEvidence(segment)
+        if evidence, segment.text.split(whereSeparator: { $0.isWhitespace }).count <= Self.maxCleanWords {
             flags.append(.tooShort)
         }
         if let avgLogprob = segment.avgLogprob, avgLogprob < Self.avgLogprobThreshold {
@@ -32,7 +41,7 @@ enum TranscriptSuspicion {
         if let noSpeechProb = segment.noSpeechProb, noSpeechProb > Self.noSpeechThreshold {
             flags.append(.highNoSpeech)
         }
-        if hasRepetitionLoop(segment.text) {
+        if evidence, hasRepetitionLoop(segment.text) {
             flags.append(.repetitionLoop)
         }
         return flags

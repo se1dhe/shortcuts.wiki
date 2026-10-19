@@ -720,10 +720,22 @@ final class WorkspaceModel {
             let rawTranscript: Transcript
             let usedCachedTranscript: Bool
             if let cached = self.storedTranscript ?? self.currentProject?.transcript {
-                rawTranscript = cached
-                usedCachedTranscript = true
-                self.storedTranscript = cached
-                Self.log("Using cached transcript for longform: \(cached.segments.count) segments")
+                // Кеш лечится ДО появления потребителей транскрипта: Whisper-расшифровка
+                // меняется на авторскую текстовую дорожку контейнера (секунды ffmpeg, никогда
+                // не Whisper) — тайминги подписей обязана держать плёнка, а не декодер.
+                let repaired = await transcription.repairedCachedTranscript(
+                    fromEmbeddedTrackFor: newJob.url,
+                    existing: cached,
+                    languageHint: settings.languageOverride,
+                    modelCacheDir: settings.workingDirectory?.appendingPathComponent("huggingface"),
+                    sourceURL: EmbeddedSubtitleService.projectSourceURL(
+                        projectSource: self.currentProject?.sourceMovieURL,
+                        proxyURL: newJob.url)
+                )
+                rawTranscript = repaired ?? cached
+                usedCachedTranscript = repaired == nil
+                self.storedTranscript = rawTranscript
+                Self.log("Использован сохранённый транскрипт для эссе: кью \(rawTranscript.segments.count)")
             } else {
                 usedCachedTranscript = false
                 self.progressTracker.startTranscription(totalSeconds: newJob.durationSeconds)
@@ -731,7 +743,12 @@ final class WorkspaceModel {
                     for: newJob.url,
                     languageHint: settings.languageOverride,
                     modelCacheDir: settings.workingDirectory?.appendingPathComponent("huggingface"),
-                    initialPrompt: Self.whisperInitialPrompt(for: movie)
+                    initialPrompt: Self.whisperInitialPrompt(for: movie),
+                    // Диалог читаем из авторовых субтитров исходного контейнера: прокси
+                    // нормализуется с -sn -dn, текстовые дорожки в нём вырезаны.
+                    sourceURL: EmbeddedSubtitleService.projectSourceURL(
+                        projectSource: self.currentProject?.sourceMovieURL,
+                        proxyURL: newJob.url)
                 ) { @Sendable [weak self] sec in
                     Task { @MainActor in
                         self?.progressTracker.updateTranscriptionProgress(processedSeconds: sec)
