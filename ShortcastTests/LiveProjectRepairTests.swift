@@ -187,13 +187,25 @@ struct LiveProjectRepairTests {
         record("безмолвных окон: \(arc.wordlessSpans.count) на \(Int(arc.wordlessSpans.reduce(0.0) { $0 + $1.duration }))с")
         record("интро: тезис «\(arc.introThesis ?? "нет")», цитата «\(arc.introQuote ?? "нет")»")
 
-        let maxGap = arc.acts.map { maxIntraActGap($0.segments) }.max() ?? 0
+        // Разброс считается по клипам, где монтаж обязан говорить: прыжок через весь финал
+        // к терминальному безмолвному клипу — объявленный замысел (`wordlessSpans`), а не
+        // потерянный горизонт чейнинга. Без этого исключения приёмка числила дефектом то,
+        // что режиссёр снял сознательно, и гейт был непроходим в принципе.
         let hops = arc.acts.flatMap { act -> [Double] in
             let sorted = act.segments.sorted { $0.start < $1.start }
             guard sorted.count > 1 else { return [] }
-            return zip(sorted.dropFirst(), sorted).map { next, previous in next.start - previous.end }
+            return zip(sorted.dropFirst(), sorted)
+                .filter { next, _ in !overlapsWordless(next, spans: arc.wordlessSpans) }
+                .map { next, previous in next.start - previous.end }
         }
-        record("разброс: макс пропуск внутри акта \(Int(maxGap))с, пропусков дальше предпочтения \(Int(LongformNarrativeDirector.chainHorizonSeconds))с — \(hops.filter { $0 > LongformNarrativeDirector.chainHorizonSeconds }.count)")
+        let maxGap = hops.max() ?? 0
+        let exempt = arc.acts.reduce(0) { total, act in
+            let sorted = act.segments.sorted { $0.start < $1.start }
+            return total + zip(sorted.dropFirst(), sorted)
+                .filter { next, _ in overlapsWordless(next, spans: arc.wordlessSpans) }
+                .count
+        }
+        record("разброс: макс пропуск внутри акта \(Int(maxGap))с (кроме прыжков к безмолвным окнам, их \(exempt)), пропусков дальше предпочтения \(Int(LongformNarrativeDirector.chainHorizonSeconds))с — \(hops.filter { $0 > LongformNarrativeDirector.chainHorizonSeconds }.count)")
         record("эфир без окон: \(Int(spoken.voiced))с речи из \(Int(spoken.seconds))с, средняя доля речи \(Int((spoken.meanCoverage * 100).rounded()))%")
 
         // 3. Почему акт недобран: окна бит-карты или гейты речи. Тот же чейнинг с теми же
@@ -215,6 +227,60 @@ struct LiveProjectRepairTests {
             grid.append("\(actType.rawValue): \(Int(total))с из \(Int(budget))с (речи в окне \(Int(speech))с, клипов \(picked.count))")
         }
         record("сетка без бит-карты: \(grid.joined(separator: " | "))")
+
+        // 4. Дифференциал добора (D1). Пайплайн на этом же транскрипте возвращает из добора
+        // НОЛЬ сегментов, а сетка выше набирает в тех же окнах 40–100% бюджета. Проигрываем
+        // ровно тот вызов, что делает EssayDirectorService (окно бит-карты, minStart от конца
+        // предыдущего акта, usedRanges = предыдущие акты + собственные сцены акта, бюджет минус
+        // озвучка), и рядом — тот же вызов с выключенным полем речи. «С порогом пусто, без
+        // порога есть» отличает «материала нет» от «материал убивает рафинирование границ».
+        let totalForWindows = clean.segments.last?.end ?? filmDuration
+        let replayChainCeiling = max(0.0, totalForWindows
+            - 2 * 780 * LongformActType.catharsis.targetDurationRatio)
+        let beats = project.filmBeatMap?.beats ?? []
+        let replayWindows = EssayActCompositionService.actWindows(
+            from: beats, totalMovieDuration: totalForWindows, filmDuration: filmDuration)
+            ?? EssayActCompositionService.legacyActWindows(
+                totalMovieDuration: totalForWindows, isFullMovie: totalForWindows > 900)
+        let cachedActs = project.longformResult?.arc.acts ?? []
+        var replay: [String] = []
+        var priorRanges: [TimeSegment] = []
+        var priorEnd = 0.0
+        for (index, actType) in LongformActType.allCases.enumerated() {
+            guard index < replayWindows.count else { continue }
+            let window = replayWindows[index]
+            let own = cachedActs.first { $0.type == actType }?.segments ?? []
+            let budget = 780.0 * actType.targetDurationRatio
+            let llmVoiced = EssayDirectorService.voicedDuration(segments: own, transcript: clean)
+            let actMoments = moments.filter { moment in
+                guard let matched = moment.matchedRange, !moment.matchedByPosition else { return false }
+                return min(matched.end, window.upperBound) > max(matched.start, window.lowerBound)
+            }
+            let used = priorRanges + own
+            let target = max(0.0, budget - llmVoiced)
+            let minStart = max(window.lowerBound, priorEnd + 1.0)
+            let gated = director.heuristicActSegments(
+                from: clean.segments, in: window, minStartTime: minStart, usedRanges: used,
+                targetDuration: target, concept: concept, actType: actType,
+                chainCeiling: replayChainCeiling, cultMoments: actMoments)
+            let open = director.heuristicActSegments(
+                from: clean.segments, in: window, minStartTime: minStart, usedRanges: used,
+                targetDuration: target, concept: concept, actType: actType,
+                chainCeiling: replayChainCeiling, cultMoments: actMoments,
+                minSpeechCoverage: 0)
+            let openCoverage = open.map {
+                TranscriptMetrics.coverage(segments: clean.segments, in: $0.start ... $0.end)
+            }
+            let openSpeech = openCoverage.isEmpty
+                ? "нет клипа"
+                : "\(Int((openCoverage.reduce(0.0, +) / Double(openCoverage.count) * 100).rounded()))%"
+            replay.append("\(actType.rawValue): цель \(Int(target))с, свои \(own.count) — "
+                + "с порогом \(gated.count) клип., без порога \(open.count) клип. "
+                + "(\(Int(open.map(\.duration).reduce(0.0, +)))с, речь \(openSpeech))")
+            priorRanges += own
+            priorEnd = max(priorEnd, own.map(\.end).max() ?? priorEnd)
+        }
+        record("добор D1 (тот же вызов, что в пайплайне): \(replay.joined(separator: " | "))")
 
         #expect(rewinds == 0, "акты перекрываются: \(rewinds) перемоток порядка эссе")
         #expect(weak.isEmpty, "\(weak.count) клипов ниже пола речи: \(weak.prefix(3).map { String(format: "%.0f-%.0fс", $0.start, $0.end) })")

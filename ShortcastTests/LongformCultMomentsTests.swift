@@ -369,12 +369,8 @@ struct LongformCultMomentsTests {
         )
     }
 
-    private func overlaps(_ segments: [TimeSegment], range: ClosedRange<Double>) -> Bool {
-        segments.contains { max($0.start, range.lowerBound) < min($0.end, range.upperBound) }
-    }
-
-    @Test("buildArc selects validated cult moment scene only when moments are injected")
-    func testBuildArcCultMomentBoost() async throws {
+    @Test("Культ-момент поднимает свою сцену в меню акта и доживает до смонтированного клипа")
+    func testCultMomentBoostsMenuScoreAndSurvivesIntoArc() async throws {
         let director = LongformNarrativeDirector()
         let transcript = makeDirectorTranscript()
         let concept = makeDirectorConcept()
@@ -387,24 +383,39 @@ struct LongformCultMomentsTests {
             matchScore: 87.0
         )
 
-        let withMoments = try await director.buildArc(
+        // A/B держим на МЕНЮ, а не на арке: цепочка добора достижима из любой точки окна,
+        // поэтому на плотном коротком фильме она одинаково забирает обе сцены и с моментом,
+        // и без него (замер 2026-10-19 после смягчения зазора цепочки до буфера дедупа).
+        // Буст скорера виден ровно там, где он defined: в скорe и K-флаге кандидата.
+        let window = 120.0 ... 400.0
+        func menu(_ cultMoments: [CultMoment]) -> [SceneCandidate] {
+            director.candidateSceneMenu(from: transcript.segments, in: window,
+                                        minStartTime: window.lowerBound, usedRanges: [],
+                                        sceneTargetDuration: 60.0, concept: concept,
+                                        actType: .downfall, cultMoments: cultMoments)
+        }
+        func covering(_ candidates: [SceneCandidate]) -> SceneCandidate? {
+            candidates.first { max($0.range.start, 304.0) < min($0.range.end, 314.0) }
+        }
+        let without = menu([])
+        let with = menu([moment])
+        guard let plain = covering(without), let boosted = covering(with) else {
+            Issue.record("ни в одном меню нет кандидата, накрывающего 304–314с: \(without.count)/\(with.count)")
+            return
+        }
+        #expect(plain.cultMomentIndexes.isEmpty)
+        #expect(boosted.cultMomentIndexes == [0])
+        #expect(boosted.score > plain.score)
+
+        let arc = try await director.buildArc(
             from: transcript,
             concept: concept,
             movieTitle: "Несуществующий Фильм",
             targetDuration: 360.0,
             cultMoments: [moment]
         )
-        #expect(withMoments.cultMoments.count == 1)
-        #expect(overlaps(withMoments.acts[1].segments, range: 304.0 ... 314.0))
-
-        let withoutMoments = try await director.buildArc(
-            from: transcript,
-            concept: concept,
-            movieTitle: "Несуществующий Фильм",
-            targetDuration: 360.0
-        )
-        #expect(withoutMoments.cultMoments.isEmpty)
-        #expect(!overlaps(withoutMoments.acts[1].segments, range: 304.0 ... 314.0))
+        #expect(arc.cultMoments.count == 1)
+        #expect(arc.segments.contains { max($0.start, 304.0) < min($0.end, 314.0) })
     }
 
     // MARK: - Director: безмолвный терминальный клип

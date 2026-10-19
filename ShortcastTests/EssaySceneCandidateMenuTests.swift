@@ -61,12 +61,15 @@ struct EssaySceneCandidateMenuTests {
     /// на горизонте 180с, а не дотягиваться до следующего кластера через всю тишину фильма.
     private func makeScatteredTranscript() -> Transcript {
         var segments: [TranscriptSegment] = []
-        for base in [100.0, 800.0, 1500.0] {
+        // Острова речи по 30с через разрыв 205с: дальше строгого горизонта цепочки (180с),
+        // но внутри предела разброса (`chainRestartHorizonSeconds` = 240с). Fixture с разрывом
+        // 640с проверяла «дальше предела» вместо «дальше предпочтения».
+        for base in [100.0, 335.0, 570.0] {
             segments.append(TranscriptSegment(
-                start: base, end: base + 28.0,
+                start: base, end: base + 13.0,
                 text: "Море учит терпению каждую долгую минуту шторма ровно здесь.", words: []))
             segments.append(TranscriptSegment(
-                start: base + 30.0, end: base + 60.0,
+                start: base + 15.0, end: base + 30.0,
                 text: "Волны снова идут к берегу с упорством и верой без единого лишнего слова.", words: []))
         }
         return Transcript(segments: segments, language: "ru")
@@ -191,19 +194,19 @@ struct EssaySceneCandidateMenuTests {
     func testChainHorizonStopsBeforeDistantCluster() {
         let director = LongformNarrativeDirector()
         let transcript = makeScatteredTranscript()
-        // Бюджет 80с при ~60с сценах: акт НЕ голодный (60 ≥ 0.6×80), но и не добраный
-        // (60 < 0.95×80), поэтому цепочка пытается доbrać и натыкается на строгий горизонт:
-        // ближайший кластер через 640с тишины. Прежний потолок (3 дистанции либо бюджет)
+        // Бюджет 45с при 30с кластерах: акт НЕ голодный (30 ≥ 0.6×45), но и не добраный
+        // (30 < 0.95×45), поэтому цепочка пытается доbrać и натыкается на строгий горизонт:
+        // ближайший кластер через 205с тишины. Прежний потолок (3 дистанции либо бюджет)
         // плюс цикл horizonRetries прицепляли его в акт.
         let segments = director.heuristicActSegments(
             from: transcript.segments, in: 0.0 ... 2000.0, minStartTime: 0.0, usedRanges: [],
-            targetDuration: 80.0, concept: makeConcept(), actType: .downfall,
+            targetDuration: 45.0, concept: makeConcept(), actType: .downfall,
             chainCeiling: .infinity, cultMoments: []
         )
         #expect(segments.count == 1)
         let chosen = segments[0]
-        #expect(chosen.duration >= 40.0)
-        #expect(chosen.duration <= 80.0 * 2.2 + 1.0)
+        #expect(chosen.duration >= 25.0)
+        #expect(chosen.duration <= 45.0 * 2.2 + 1.0)
         #expect(TranscriptMetrics.coverage(segments: transcript.segments, in: chosen.start ... chosen.end)
                 >= LongformNarrativeDirector.minClipSpeechCoverage)
     }
@@ -212,39 +215,39 @@ struct EssaySceneCandidateMenuTests {
     func testStarvingActTakesOneWideHop() {
         let director = LongformNarrativeDirector()
         let transcript = makeScatteredTranscript()
-        // Бюджет 120с при ~60с сценах: после первой сцены акт на 50% бюджета ⇒ голодный,
-        // и ему разрешён один прыжок в chainRestartHorizonSeconds. Иначе фильм с островами
-        // речи по 60с собирал акт из одной сцены, а эссе выходило вдвое короче задания.
+        // Бюджет 60с при 30с кластерах: после первой сцены акт на 50% бюджета ⇒ голодный,
+        // и ему разрешён прыжок до предела разброса (`chainRestartHorizonSeconds`): без него
+        // фильм с островами речи через 205с собирал акт из одной сцены.
         let segments = director.heuristicActSegments(
             from: transcript.segments, in: 0.0 ... 2000.0, minStartTime: 0.0, usedRanges: [],
-            targetDuration: 120.0, concept: makeConcept(), actType: .downfall,
+            targetDuration: 60.0, concept: makeConcept(), actType: .downfall,
             chainCeiling: .infinity, cultMoments: []
         )
         #expect(segments.count == 2)
         let hops = zip(segments.dropFirst(), segments).map { $0.start - $1.end }
         #expect(hops.allSatisfy { $0 <= LongformNarrativeDirector.chainRestartHorizonSeconds })
-        #expect(segments.reduce(0.0) { $0 + $1.duration } >= 120.0 * 0.9)
+        #expect(segments.reduce(0.0) { $0 + $1.duration } >= 60.0 * 0.9)
     }
 
     @Test("Добор НАЗАД: якорь у края окна не оставляет акт из одной сцены")
     func testChainBackwardPickupFillsStarvedAct() {
         let director = LongformNarrativeDirector()
         let transcript = makeScatteredTranscript()
-        // minStartTime 1400с ⇒ меню видит только кластер 1500с, а весь материал до якоря
+        // minStartTime 500с ⇒ меню видит только кластер 570с, а весь материал до якоря
         // был недостижим: чисто forward-обход останавливался на «недобор 68%», и акт
         // выходил в одну сцену вместо бюджета.
         let segments = director.heuristicActSegments(
-            from: transcript.segments, in: 0.0 ... 2000.0, minStartTime: 1400.0, usedRanges: [],
-            targetDuration: 120.0, concept: makeConcept(), actType: .downfall,
+            from: transcript.segments, in: 0.0 ... 2000.0, minStartTime: 500.0, usedRanges: [],
+            targetDuration: 60.0, concept: makeConcept(), actType: .downfall,
             chainCeiling: .infinity, cultMoments: []
         )
         #expect(segments.count == 2)
         // ряд остаётся хронологичным: добор вставлен ПЕРЕД якорем, а не догнан хвостом
         #expect(segments == segments.sorted { $0.start < $1.start })
-        // взят средний кластер (800с), а не соседний с якорем (100с) и не сам якорь;
+        // взят средний кластер (335с), а не соседний с якорем (100с) и не сам якорь;
         // полосы с запасом по краям: границы клипа рафинируются детектором предложений
-        #expect(segments[0].start >= 700.0 && segments[0].start < 1000.0)
-        #expect(segments[1].start >= 1400.0 && segments[1].start < 1700.0)
+        #expect(segments[0].start >= 250.0 && segments[0].start < 450.0)
+        #expect(segments[1].start >= 500.0 && segments[1].start < 700.0)
         // добор шёл НАЗАД через разрыв больше строгого горизонта: forward-полоса от конца
         // якоря пуста, и без backward-полосы акт остался бы в одну сцену
         let gap = segments[1].start - segments[0].end
@@ -255,7 +258,7 @@ struct EssaySceneCandidateMenuTests {
                                                in: segment.start ... segment.end)
                     >= LongformNarrativeDirector.minClipSpeechCoverage)
         }
-        #expect(segments.reduce(0.0) { $0 + $1.duration } >= 120.0 * 0.9)
+        #expect(segments.reduce(0.0) { $0 + $1.duration } >= 60.0 * 0.9)
     }
 
     @Test("Цепочка добирает сцену внутри горизонта (предел не режет легальных соседей)")
@@ -301,6 +304,26 @@ struct EssaySceneCandidateMenuTests {
         #expect(LongformNarrativeDirector.pickSelected(from: [], anchorEnd: 200, tolerance: 40) == nil)
     }
 
+    @Test("rankedPicks: ряд пробуемых сцен — якорь впереди, остальные по скору")
+    func testRankedPicksOrdering() {
+        let scored = [
+            LongformNarrativeDirector.ScoredScene(score: 100, startIndex: 0, length: 2, startSeconds: 900),
+            LongformNarrativeDirector.ScoredScene(score: 95, startIndex: 1, length: 2, startSeconds: 200),
+            LongformNarrativeDirector.ScoredScene(score: 60, startIndex: 2, length: 2, startSeconds: 210)
+        ]
+        // Без якоря — строгий порядок скора: голова ряда = прежний победитель.
+        let plain = LongformNarrativeDirector.rankedPicks(from: scored, anchorEnd: nil, tolerance: 40)
+        #expect(plain.map(\.startIndex) == [0, 1, 2])
+        #expect(plain.first == LongformNarrativeDirector.pickSelected(from: scored, anchorEnd: nil, tolerance: 40))
+        // С якорем: сначала допуск 40 очков по близости к якорю, затем ВСЁ остальное — иначе
+        // отвергнутый привязкой лидер уносил бы с собой весь акт.
+        let anchored = LongformNarrativeDirector.rankedPicks(from: scored, anchorEnd: 210, tolerance: 40)
+        #expect(anchored.first?.startIndex == 2)
+        #expect(anchored.map(\.startIndex) == [2, 1, 0])
+        #expect(anchored.count == scored.count)
+        #expect(LongformNarrativeDirector.rankedPicks(from: [], anchorEnd: 210, tolerance: 40).isEmpty)
+    }
+
     @Test("Notice деградаций называют реальные числа (B1.4, B1.5)")
     func testDegradationNoticesCarryNumbers() {
         let stop = LongformNarrativeDirector.chainStopNotice(anchor: 500, nearestStart: 2100,
@@ -314,12 +337,21 @@ struct EssaySceneCandidateMenuTests {
                 .contains("не прошёл"))
         let unfilled = LongformNarrativeDirector.unfilledActNotice(
             actType: .catharsis, window: 100.0 ... 400.0, minStartTime: 120, segmentsInWindow: 3,
-            windowCoverage: 0.04, targetDuration: 156, minSpeechCoverage: 0.35, rejectedByGate: 7
+            windowCoverage: 0.04, targetDuration: 156, minSpeechCoverage: 0.35,
+            funnel: LongformNarrativeDirector.SceneFunnel(
+                starts: 30, belowDuration: 11, incompleteThought: 4, belowSpeech: 7,
+                overlapping: 2, belowRefine: 3),
+            stage: "эвристика/добор акта"
         )
         #expect(unfilled.contains("окно 100–400с"))
         #expect(unfilled.contains("речь окна 4%"))
         #expect(unfilled.contains("порог речи 35%"))
-        #expect(unfilled.contains("гейт отсеял 7 кандидатов"))
+        // Каждая причина снятия названа числом: «гейт отсеял 7» без остальных счётчиков
+        // выглядел правдоподобно и уводил расследование не туда.
+        #expect(unfilled.contains("речь 7"))
+        #expect(unfilled.contains("длительность 11"))
+        #expect(unfilled.contains("привязка границ 3"))
+        #expect(unfilled.contains("годных 3 из 30"))
         #expect(unfilled.contains("синтетический молчаливый блок запрещён"))
     }
 
